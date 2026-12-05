@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shapefix"
+version = "0.1.0"
+description = "PyTorch 计算图的张量形状抽象解释、反例生成与修复合成"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "shapefix" }]
+keywords = ["program-analysis", "abstract-interpretation", "pytorch", "static-analysis"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+dependencies = [
+  "numpy>=1.26",
+  "torch>=2.3",
+  "z3-solver>=4.12",
+  "networkx>=3.2",
+  "graphviz>=0.20",
+  "rich>=13.0",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-xdist>=3.5",
+  "hypothesis>=6.100",
+  "sympy>=1.12",
+  "ruff>=0.4",
+  "mypy>=1.10",
+]
+bench = [
+  "torchvision>=0.18",
+  "timm>=1.0",
+  "transformers>=4.40",
+  "pandas>=2.2",
+  "matplotlib>=3.8",
+]
+
+[project.scripts]
+shapefix = "shapefix.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+shapefix = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "slow: 需要真实模型或较长运行时间的测试",
+  "spec: 待实现的行为规格测试（实现后去掉 skip）",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.13"
+mypy_path = "src"
+packages = ["shapefix"]
+ignore_missing_imports = true
+warn_unused_ignores = true
