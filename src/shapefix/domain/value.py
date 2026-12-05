@@ -58,18 +58,18 @@ def dim_join(a: Dim, b: Dim) -> Dim:
 
 
 def dim_add(a: Dim, b: Dim) -> Dim:
-    if a is BOT or b is BOT:
+    if isinstance(a, _Bot) or isinstance(b, _Bot):
         return BOT
-    if a is TOP or b is TOP:
+    if isinstance(a, _Top) or isinstance(b, _Top):
         return TOP
     result = a + b
     return result if result.degree() <= MAX_DEG else TOP
 
 
 def dim_mul(a: Dim, b: Dim) -> Dim:
-    if a is BOT or b is BOT:
+    if isinstance(a, _Bot) or isinstance(b, _Bot):
         return BOT
-    if a is TOP or b is TOP:
+    if isinstance(a, _Top) or isinstance(b, _Top):
         return TOP
     result = a * b
     return result if result.degree() <= MAX_DEG else TOP
@@ -107,12 +107,12 @@ class AbsTuple:
     items: tuple[AbsVal, ...]
 
 
-AbsVal = AbsTensor | AbsInt | AbsTuple | None | _Top
+AbsVal = AbsTensor | AbsInt | AbsTuple | None | _Top | _Bot
 
 
 def join(a: AbsVal, b: AbsVal) -> AbsVal:
     """两个抽象值的最小上界。"""
-    if a is BOT or b is BOT:  # type: ignore[comparison-overlap]
+    if a is BOT or b is BOT:
         return b if a is BOT else a
     if a is TOP or b is TOP:
         return TOP

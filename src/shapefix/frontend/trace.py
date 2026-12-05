@@ -40,7 +40,7 @@ def node_shape_table(
 
 
 def example_inputs_of(
-    module: nn.Module, spec: list[tuple[int, ...]], nvars: int
+    module: nn.Module, spec: list[tuple[str, ...]], nvars: int
 ) -> tuple[torch.Tensor, ...]:
     """TODO(W1): 按输入规格生成用于追踪的具体输入张量。"""
     raise NotImplementedError
