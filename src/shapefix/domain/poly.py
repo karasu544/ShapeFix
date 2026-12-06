@@ -65,32 +65,111 @@ class Poly:
             raise IndexError(f"variable index {i} out of range for nvars={nvars}")
         return cls(nvars, {tuple(1 if j == i else 0 for j in range(nvars)): 1})
 
-    # ---------- 运算（TODO: W1） ----------
+    # ---------- 运算 ----------
 
-    def __add__(self, other: Poly) -> Poly:
-        raise NotImplementedError("W1: 合并同类项")
+    def __add__(self, other: Poly | int) -> Poly:
+        if isinstance(other, int):
+            other = Poly.const(self.nvars, other)
+        elif not isinstance(other, Poly):
+            return NotImplemented
 
-    def __radd__(self, other: int) -> Poly:
-        return self + Poly.const(self.nvars, other)
+        if self.nvars != other.nvars:
+            raise ValueError(f"nvars mismatch: {self.nvars} vs {other.nvars}")
+
+        terms = dict(self.terms)
+        for exp, coeff in other.terms.items():
+            terms[exp] = terms.get(exp, 0) + coeff
+
+        return Poly(self.nvars, terms)
+
+    def __radd__(self, other: object) -> Poly:
+        if isinstance(other, int):
+            return self + other
+        return NotImplemented
 
     def __neg__(self) -> Poly:
-        raise NotImplementedError("W1")
+        return Poly(self.nvars, {exp: -coeff for exp, coeff in self.terms.items()})
 
-    def __sub__(self, other: Poly) -> Poly:
+    def __sub__(self, other: Poly | int) -> Poly:
         return self + (-other)
 
-    def __mul__(self, other: Poly) -> Poly:
-        raise NotImplementedError("W1: 指数相加、系数相乘")
+    def __mul__(self, other: Poly | int) -> Poly:
+        if isinstance(other, int):
+            other = Poly.const(self.nvars, other)
+        elif not isinstance(other, Poly):
+            return NotImplemented
+        if self.nvars != other.nvars:
+            raise ValueError(f"nvars mismatch: {self.nvars} vs {other.nvars}")
+        terms: dict[tuple[int, ...], int] = {}
+        for e1, c1 in self.terms.items():
+            for e2, c2 in other.terms.items():
+                exp = tuple(a + b for a, b in zip(e1, e2, strict=True))
+                terms[exp] = terms.get(exp, 0) + c1 * c2
+        return Poly(self.nvars, terms)
 
     def __rmul__(self, other: int) -> Poly:
-        return self * Poly.const(self.nvars, other)
+        if isinstance(other, int):
+            return self * other
+        return NotImplemented
 
     def __pow__(self, k: int) -> Poly:
-        raise NotImplementedError("W1")
+        if not isinstance(k, int):
+            return NotImplemented
+        if k < 0:
+            raise ValueError("negative exponent: polynomial ring has no inverse")
+        result = Poly.const(self.nvars, 1)
+        for _ in range(k):
+            result = result * self
+        return result
 
     def div_exact(self, other: Poly) -> Poly | None:
         """整系数多项式除法；不能整除时返回 ``None``（用于 reshape 的 ``-1`` 反解）。"""
-        raise NotImplementedError("W1")
+        if not isinstance(other, Poly):
+            raise TypeError("divisor must be a Poly")
+        if self.nvars != other.nvars:
+            raise ValueError(f"nvars mismatch: {self.nvars} vs {other.nvars}")
+        if not other.terms:
+            raise ZeroDivisionError("division by the zero polynomial")
+        if not self.terms:
+            return Poly(self.nvars, {})
+
+        if len(other.terms) == 1:
+            ((dexp, dc),) = other.terms.items()
+            quotient: dict[tuple[int, ...], int] = {}
+            for exp, c in self.terms.items():
+                if any(a < b for a, b in zip(exp, dexp, strict=True)):
+                    return None  # 有项的指数不够
+                if c % dc != 0:
+                    return None  # 系数除不尽
+                quotient[tuple(a - b for a, b in zip(exp, dexp, strict=True))] = c // dc
+            return Poly(self.nvars, quotient)
+
+        def order(exp: tuple[int, ...]) -> tuple[int, tuple[int, ...]]:
+            return (sum(exp), exp)  # 分级字典序
+
+        num = dict(self.terms)
+        den_lt = max(other.terms, key=order)
+        den_lc = other.terms[den_lt]
+        quotient = {}
+
+        while num:
+            lt = max(num, key=order)
+            lc = num[lt]
+            if not all(a >= b for a, b in zip(lt, den_lt, strict=True)):
+                return None  # 余式非空 => 不整除
+            exp = tuple(a - b for a, b in zip(lt, den_lt, strict=True))
+            if lc % den_lc != 0:
+                return None  # 整数系数商不存在
+            coeff = lc // den_lc
+
+            quotient[exp] = quotient.get(exp, 0) + coeff
+            for dexp, dc in other.terms.items():
+                e = tuple(a + b for a, b in zip(exp, dexp, strict=True))
+                num[e] = num.get(e, 0) - coeff * dc
+                if num[e] == 0:
+                    del num[e]
+
+        return Poly(self.nvars, quotient)
 
     # ---------- 查询 ----------
 
@@ -131,6 +210,8 @@ class Poly:
                 parts.append(f"{coeff}")
             elif coeff == 1:
                 parts.append(mono)
+            elif coeff == -1:
+                parts.append(f"-{mono}")
             else:
                 parts.append(f"{coeff}*{mono}")
         return " + ".join(parts).replace("+ -", "- ")

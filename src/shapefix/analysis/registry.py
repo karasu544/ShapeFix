@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 from shapefix.domain.value import AbsVal
 
@@ -39,9 +38,24 @@ def transfer_for(name: str) -> TransferFn:
         raise KeyError(f"no transfer function for {name!r}") from None
 
 
-def normalize_op_name(target: Any) -> str:
-    """把 fx 的 target 统一成字符串 op 名。
+MODULE_OPS = {
+    "Linear": "linear",
+    "ReLU": "relu",
+    "Dropout": "dropout",
+    "Flatten": "flatten",
+    "Conv2d": "conv2d",
+    "BatchNorm2d": "batch_norm",
+    "LayerNorm": "layer_norm",
+    "MaxPool2d": "max_pool2d",
+}
 
-    TODO(W2): 处理 ``torch.ops.aten.add.Tensor``、``builtins.add``、``operator.add`` 等形态。
-    """
-    raise NotImplementedError
+
+def normalize_op_name(node, gm) -> str:
+    if node.op == "call_method":
+        return node.target
+    if node.op == "call_function":
+        return getattr(node.target, "__name__", str(node.target))
+    if node.op == "call_module":
+        cls = type(gm.get_submodule(node.target)).__name__
+        return MODULE_OPS.get(cls, cls)
+    raise ValueError(f"unsupported node op: {node.op}")
