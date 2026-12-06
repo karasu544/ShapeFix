@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from shapefix.analysis.ops._common import prod
 from shapefix.analysis.registry import register
-from shapefix.domain.value import AbsVal
+from shapefix.domain.value import TOP, AbsInt, AbsTensor, AbsTuple, AbsVal
 
 
 @register("embedding", "embedding_bag")
@@ -24,12 +25,35 @@ def to_dtype(
     raise NotImplementedError("W2")
 
 
-@register("size", "shape", "numel", "dim")
-def size_like(
+@register("size")
+def size(
     ins: list[AbsVal], args: tuple[Any, ...], kwargs: dict[str, Any], ctx: Any
 ) -> list[AbsVal]:
-    """返回 ``AbsInt``，是 view 等算子的关键参数来源。"""
-    raise NotImplementedError("W2")
+    """``x.size(dim) -> int``；``x.size() -> tuple``。"""
+    x = ins[0]
+    if not isinstance(x, AbsTensor) or x.rank == 0:
+        return [TOP]
+    if len(args) > 1 and isinstance(args[1], int):
+        return [AbsInt(x.shape[args[1] % x.rank])]
+    return [AbsTuple(tuple(AbsInt(d) for d in x.shape))]
+
+
+@register("numel")
+def numel(
+    ins: list[AbsVal], args: tuple[Any, ...], kwargs: dict[str, Any], ctx: Any
+) -> list[AbsVal]:
+    x = ins[0]
+    if not isinstance(x, AbsTensor):
+        return [TOP]
+    return [AbsInt(prod(x.shape, ctx))]
+
+
+@register("dim")
+def dim(ins: list[AbsVal], args: tuple[Any, ...], kwargs: dict[str, Any], ctx: Any) -> list[AbsVal]:
+    x = ins[0]
+    if not isinstance(x, AbsTensor):
+        return [TOP]
+    return [AbsInt(ctx.const(x.rank))]
 
 
 @register("lstm", "gru", "rnn")

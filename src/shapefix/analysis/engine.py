@@ -22,7 +22,7 @@ from shapefix.analysis.errors import ShapeError
 from shapefix.analysis.registry import normalize_op_name, transfer_for
 from shapefix.domain.concrete import format_dim
 from shapefix.domain.poly import Poly
-from shapefix.domain.value import TOP, AbsTensor, AbsTuple, AbsVal
+from shapefix.domain.value import TOP, AbsInt, AbsTensor, AbsTuple, AbsVal
 from shapefix.frontend.lift import SymbolicSpec
 
 
@@ -120,7 +120,14 @@ def analyze_graph(
         kwargs = resolve(node.kwargs, env)
         ins = collect_tensors(args)
 
-        outs = fn(ins, args, kwargs, ctx)
+        try:
+            outs = fn(ins, args, kwargs, ctx)
+        except NotImplementedError:
+            # 已注册但还没实现的算子：降级为 ⊤，记录后继续
+            ctx.unknown.append(op)
+            env[node.name] = TOP
+            continue
+
         env[node.name] = outs[0] if len(outs) == 1 else AbsTuple(tuple(outs))
 
     return env, ctx.errors
@@ -210,7 +217,13 @@ def _concrete_shape(raw: str, symbol_default: int = 2) -> tuple[int, ...]:
     return tuple(out)
 
 
-def _shape_text(value) -> str:
+def _shape_text(value: AbsVal) -> str:
+    if value is TOP:
+        return "TOP"
     if isinstance(value, AbsTensor):
         return "(" + ", ".join(format_dim(d) for d in value.shape) + ")"
+    if isinstance(value, AbsInt):
+        return f"int({format_dim(value.value)})"
+    if isinstance(value, AbsTuple):
+        return "(" + ", ".join(_shape_text(v) for v in value.items) + ")"
     return repr(value)

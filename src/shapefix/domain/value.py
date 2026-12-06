@@ -24,7 +24,7 @@ class _Top:
         return cls._instance
 
     def __repr__(self) -> str:
-        return "⊤"
+        return "TOP"
 
 
 class _Bot:
@@ -37,7 +37,7 @@ class _Bot:
         return cls._instance
 
     def __repr__(self) -> str:
-        return "⊥"
+        return "BOT"
 
 
 TOP = _Top()
