@@ -140,9 +140,11 @@ shapefix repair examples/repair.py:TwoBranchView `
 
 当前候选类型：
 
-- `Linear` 的 `in_features/out_features`、`ConvNd` 的 `in_channels/out_channels`；
-- `Linear` adapter 插入（保留原模块权重，新增参数）；
+- `Linear` 的 `in_features/out_features`、`ConvNd` 的 `in_channels/out_channels`、
+  `BatchNorm` 的 `num_features`、`LayerNorm` 的 `normalized_shape`、`Embedding` 的 `embedding_dim`；
+- `Linear` adapter 和 `ConvNd` 1×1 adapter 插入（保留原模块权重，新增参数）；
 - `view/reshape` 的目标常量替换为 `-1`、替换为期望输出维度、或改成 `(size(0), -1)`；
+- 在 `Linear` 前插入 `flatten(start)`，在 `matmul/bmm/mm` 前插入 `transpose(-1,-2)`；
 - `if` 条件取反（谓词翻转，风险较高）；
 - 组合编辑（默认最多 2 个编辑，迭代加深搜索）。
 
@@ -151,7 +153,7 @@ shapefix repair examples/repair.py:TwoBranchView `
 候选按编辑数和语义风险排序。支持 `--json`、`--max-edits`、`--target-condition`。
 
 详细介绍和限制见 [docs/repair.md](docs/repair.md)。当前没有实现的包括动态循环/循环边界修改、
-`Conv` adapter、`transpose/permute/flatten` 插入、频谱排序、Delta Debugging 最小化等。
+`permute/unsqueeze/squeeze/expand` 插入、频谱排序、Delta Debugging 最小化等。
 
 ## 里程碑
 

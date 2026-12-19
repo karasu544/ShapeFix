@@ -2,6 +2,7 @@
 
 from shapefix.repair.edits import (
     AdapterEdit,
+    CallArgOpEdit,
     Edit,
     GuardEdit,
     ModuleEdit,
@@ -22,6 +23,7 @@ from shapefix.repair.transform import Transform, search_transforms
 
 __all__ = [
     "AdapterEdit",
+    "CallArgOpEdit",
     "Candidate",
     "Edit",
     "GuardEdit",

@@ -22,6 +22,7 @@ from shapefix.frontend.lift import SymbolicSpec, build_spec
 from shapefix.frontend.loader import make_example_inputs
 from shapefix.repair.edits import (
     AdapterEdit,
+    CallArgOpEdit,
     Edit,
     GuardEdit,
     ModuleEdit,
@@ -35,6 +36,7 @@ from shapefix.repair.synthesis import (
     RepairResult,
     SymbolicDiagnosis,
     _producer,
+    _producer_edit,
     _view_candidates,
 )
 from shapefix.repair.target import (
@@ -224,6 +226,59 @@ def _symbolic_view_candidates(
     return edits
 
 
+def _product_poly(dims: tuple[Any, ...], nvars: int) -> Poly | None:
+    product: Any = Poly.const(nvars, 1)
+    for dim in dims:
+        if not isinstance(dim, Poly):
+            return None
+        product = product * dim
+    return product if isinstance(product, Poly) else None
+
+
+def _matmul_transpose_symbolic(
+    record: CallRecord,
+    fdef: ast.FunctionDef,
+    assumptions: list[Any],
+    nvars: int,
+) -> set[Edit]:
+    if record.lineno is None or record.col_offset is None:
+        return set()
+    if len(record.input_shapes) != 2:
+        return set()
+    a, b = record.input_shapes
+    if len(a) < 2 or len(b) < 2:
+        return set()
+    call = find_call(fdef, record.lineno, record.col_offset)
+    if call is None or len(call.args) != 2:
+        return set()
+    a_swapped = list(a)
+    a_swapped[-1], a_swapped[-2] = a_swapped[-2], a_swapped[-1]
+    b_swapped = list(b)
+    b_swapped[-1], b_swapped[-2] = b_swapped[-2], b_swapped[-1]
+    edits: set[Edit] = set()
+    if _implies(assumptions, ("eq", tuple(a_swapped)[-1], b[-2]), nvars) is True:
+        edits.add(
+            CallArgOpEdit(
+                lineno=record.lineno,
+                col_offset=record.col_offset,
+                arg_index=0,
+                op="transpose_last2",
+                risk=3,
+            )
+        )
+    if _implies(assumptions, ("eq", a[-1], tuple(b_swapped)[-2]), nvars) is True:
+        edits.add(
+            CallArgOpEdit(
+                lineno=record.lineno,
+                col_offset=record.col_offset,
+                arg_index=1,
+                op="transpose_last2",
+                risk=3,
+            )
+        )
+    return edits
+
+
 def _generate_symbolic_edits(
     model: nn.Module,
     fdef: ast.FunctionDef,
@@ -259,6 +314,9 @@ def _generate_symbolic_edits(
                         record, fdef, analysis.expected, path.assumptions, nvars
                     )
                 )
+            if record.op in ("matmul", "bmm", "mm"):
+                edits.update(_matmul_transpose_symbolic(record, fdef, path.assumptions, nvars))
+                continue
             if record.module_path is None:
                 continue
             try:
@@ -266,7 +324,7 @@ def _generate_symbolic_edits(
             except AttributeError:
                 continue
             input_shape = record.input_shapes[0] if record.input_shapes else None
-            record_bad = record.record_id in bad_ids or bool(record.errors or record.hard_errors)
+            record_bad = record.record_id in bad_ids
             if isinstance(module, nn.Linear):
                 if record_bad:
                     value = (
@@ -287,23 +345,50 @@ def _generate_symbolic_edits(
                                         adapter_name=(
                                             f"_shapefix_adapter_{record.lineno}_{record.col_offset}"
                                         ),
-                                        in_features=value,
-                                        out_features=module.in_features,
+                                        in_value=value,
+                                        out_value=module.in_features,
+                                        kind="linear",
                                     )
                                 )
-                    producer = _producer(records, index, input_shape)
                     if (
-                        producer is not None
-                        and producer.module_path is not None
-                        and producer.record_id in allowed_ids
+                        input_shape
+                        and len(input_shape) > 2
+                        and record.lineno is not None
+                        and record.col_offset is not None
                     ):
-                        edits.add(
-                            ModuleEdit(
-                                "linear_out",
-                                producer.module_path,
-                                module.in_features,
-                            )
-                        )
+                        call = find_call(fdef, record.lineno, record.col_offset)
+                        if call is not None and call.args:
+                            for start in range(1, len(input_shape)):
+                                product = _product_poly(tuple(input_shape[start:]), nvars)
+                                if product is None:
+                                    continue
+                                if (
+                                    _implies(
+                                        path.assumptions,
+                                        (
+                                            "eq",
+                                            product,
+                                            Poly.const(nvars, module.in_features),
+                                        ),
+                                        nvars,
+                                    )
+                                    is True
+                                ):
+                                    edits.add(
+                                        CallArgOpEdit(
+                                            lineno=record.lineno,
+                                            col_offset=record.col_offset,
+                                            arg_index=0,
+                                            op="flatten",
+                                            arg=start,
+                                            risk=2,
+                                        )
+                                    )
+                    producer = _producer(records, index, input_shape)
+                    if producer is not None and producer.record_id in allowed_ids:
+                        producer_edit = _producer_edit(model, producer, module)
+                        if producer_edit is not None:
+                            edits.add(producer_edit)
                 elif (
                     path.output_mismatch
                     and output_shape is not None
@@ -323,19 +408,32 @@ def _generate_symbolic_edits(
                     )
                     if value is not None and value != module.in_channels:
                         edits.add(ModuleEdit("conv_in", record.module_path, value))
+                        if record.lineno is not None and record.col_offset is not None:
+                            call = find_call(fdef, record.lineno, record.col_offset)
+                            if call is not None and call.args:
+                                conv_kind = {
+                                    nn.Conv1d: "conv1d",
+                                    nn.Conv2d: "conv2d",
+                                    nn.Conv3d: "conv3d",
+                                }[type(module)]
+                                edits.add(
+                                    AdapterEdit(
+                                        lineno=record.lineno,
+                                        col_offset=record.col_offset,
+                                        module_path=record.module_path,
+                                        adapter_name=(
+                                            f"_shapefix_adapter_{record.lineno}_{record.col_offset}"
+                                        ),
+                                        in_value=value,
+                                        out_value=module.in_channels,
+                                        kind=conv_kind,
+                                    )
+                                )
                     producer = _producer(records, index, input_shape)
-                    if (
-                        producer is not None
-                        and producer.module_path is not None
-                        and producer.record_id in allowed_ids
-                    ):
-                        edits.add(
-                            ModuleEdit(
-                                "conv_out",
-                                producer.module_path,
-                                module.in_channels,
-                            )
-                        )
+                    if producer is not None and producer.record_id in allowed_ids:
+                        producer_edit = _producer_edit(model, producer, module)
+                        if producer_edit is not None:
+                            edits.add(producer_edit)
                 elif (
                     path.output_mismatch
                     and output_shape is not None
@@ -347,6 +445,65 @@ def _generate_symbolic_edits(
                     new_out = _unique_value(analysis.expected[1], path.assumptions, nvars)
                     if new_out is not None and new_out != module.out_channels:
                         edits.add(ModuleEdit("conv_out", record.module_path, new_out))
+            elif isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+                if record_bad:
+                    value = (
+                        _unique_value(input_shape[1], path.assumptions, nvars)
+                        if input_shape is not None and len(input_shape) > 1
+                        else None
+                    )
+                    if value is not None and value != module.num_features:
+                        edits.add(
+                            ModuleEdit(
+                                "batchnorm_features",
+                                record.module_path,
+                                value,
+                            )
+                        )
+                    producer = _producer(records, index, input_shape)
+                    if producer is not None and producer.record_id in allowed_ids:
+                        producer_edit = _producer_edit(model, producer, module)
+                        if producer_edit is not None:
+                            edits.add(producer_edit)
+            elif isinstance(module, nn.LayerNorm):
+                if record_bad:
+                    normalized = tuple(int(v) for v in module.normalized_shape)
+                    if input_shape:
+                        take = min(len(normalized), len(input_shape))
+                        actual_dims = input_shape[-take:]
+                        values: list[int] = []
+                        for dim in actual_dims:
+                            value = _unique_value(dim, path.assumptions, nvars)
+                            if value is None:
+                                values = []
+                                break
+                            values.append(value)
+                        if values:
+                            new_shape = tuple(values)
+                            if new_shape != normalized:
+                                edits.add(
+                                    ModuleEdit(
+                                        "layernorm_shape",
+                                        record.module_path,
+                                        new_shape,
+                                    )
+                                )
+                    producer = _producer(records, index, input_shape)
+                    if producer is not None and producer.record_id in allowed_ids:
+                        producer_edit = _producer_edit(model, producer, module)
+                        if producer_edit is not None:
+                            edits.add(producer_edit)
+            elif (
+                isinstance(module, nn.Embedding)
+                and path.output_mismatch
+                and output_shape is not None
+                and record.output_shape == output_shape
+                and analysis.expected is not None
+                and len(analysis.expected) == len(output_shape)
+            ):
+                new_out = _unique_value(analysis.expected[-1], path.assumptions, nvars)
+                if new_out is not None and new_out != module.embedding_dim:
+                    edits.add(ModuleEdit("embedding_dim", record.module_path, new_out))
 
     ordered = sorted(edits, key=lambda edit: (edit.risk, edit.describe()))
     return ordered[:max_candidates]

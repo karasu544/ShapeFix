@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from examples.control_flow import IfModel
 from examples.mlp import MLP, BadMLP
-from examples.repair import LoopView, TwoBranchView
+from examples.repair import (
+    BatchNormModel,
+    ConvModel,
+    EmbeddingModel,
+    EmbeddingOutModel,
+    FlattenLinear,
+    LayerNormModel,
+    LoopView,
+    TransposeMatMul,
+    TwoBranchView,
+)
 
 from shapefix.frontend.ast_frontend import analyze_ast
 from shapefix.frontend.lift import build_spec
@@ -112,3 +122,52 @@ def test_dynamic_backward_slice_follows_data_dependencies() -> None:
     slice_ = dynamic_backward_slice(records, failed)
     paths = {record.module_path for record in slice_.records}
     assert {"fc1", "fc2"} <= paths
+
+
+def test_conv_in_channels_and_adapter() -> None:
+    result = _repair(ConvModel(), [ShapeTest((2, 4, 8, 8), (2, 8, 8, 8))])
+    assert result.status == "repaired"
+    descriptions = {tuple(group) for group in _edit_texts(result)}
+    assert ("conv.in_channels -> 4",) in descriptions
+    assert ("insert conv2d 1x1 adapter (4 -> 3) before conv",) in descriptions
+
+
+def test_batchnorm_features_candidate() -> None:
+    result = _repair(BatchNormModel(), [ShapeTest((2, 4, 4, 4), (2, 4, 4, 4))])
+    assert result.status == "repaired"
+    assert _edit_texts(result)[0] == ["bn.num_features -> 4"]
+
+
+def test_layernorm_shape_candidate() -> None:
+    result = _repair(LayerNormModel(), [ShapeTest((2, 4, 6), (2, 4, 6))])
+    assert result.status == "repaired"
+    assert _edit_texts(result)[0] == ["ln.normalized_shape -> (6)"]
+
+
+def test_embedding_repair() -> None:
+    result = _repair(EmbeddingModel(), [ShapeTest((2, 3), (2, 3, 4))])
+    assert result.status == "repaired"
+    descriptions = {tuple(group) for group in _edit_texts(result)}
+    assert ("fc.in_features -> 8",) in descriptions
+    assert ("insert Linear(8, 16) adapter before fc",) in descriptions
+    assert ("emb.embedding_dim -> 16",) in descriptions
+
+
+def test_embedding_output_mismatch() -> None:
+    result = _repair(EmbeddingOutModel(), [ShapeTest((2, 3), (2, 3, 16))])
+    assert result.status == "repaired"
+    assert ("emb.embedding_dim -> 16",) in {tuple(group) for group in _edit_texts(result)}
+
+
+def test_flatten_before_linear() -> None:
+    result = _repair(FlattenLinear(), [ShapeTest((2, 8, 8), (2, 4))])
+    assert result.status == "repaired"
+    texts = [text for group in _edit_texts(result) for text in group]
+    assert any("insert flatten(1)" in text for text in texts)
+
+
+def test_transpose_before_matmul() -> None:
+    result = _repair(TransposeMatMul(), [ShapeTest((2, 8, 4), (2, 8, 8))])
+    assert result.status == "repaired"
+    texts = [text for group in _edit_texts(result) for text in group]
+    assert any("arg 1 insert transpose(-1, -2)" in text for text in texts)

@@ -89,8 +89,11 @@ shapefix repair examples/mlp.py:MLP `
 
 - `Linear`：`in_features` / `out_features`；
 - `Conv1d/2d/3d`：`in_channels` / `out_channels`；
-- 支持消费者改输入和生产者改输出两个方向；
-- 输出不匹配时尝试最后一个 `Linear/Conv` 的 out 维度。
+- `BatchNorm1d/2d/3d`：`num_features`；
+- `LayerNorm`：`normalized_shape`；
+- `Embedding`：`embedding_dim`；
+- 支持消费者改输入和生产者改输出两个方向（包括 Embedding 输出维度、Conv 输出通道）；
+- 输出不匹配时尝试最后一个 `Linear/Conv/Embedding` 的输出维度。
 
 ### `view/reshape` 目标修改（风险 2–3）
 
@@ -112,15 +115,31 @@ if S > 64:       # 改成 if not (S > 64):
 
 ### adapter 插入（风险 3）
 
-对 `Linear` 的 `in_features` 不匹配，可以插入一个 `Linear(d, in_features)` adapter：
+对 `Linear` 的 `in_features` 不匹配，插入一个 `Linear(d, in_features)` adapter；
+对 `ConvNd` 的 `in_channels` 不匹配，插入一个 1×1 的 `ConvNd(d, in_channels)` adapter。
 
-- 不修改原有 `fc` 的权重形状；
+- 不修改原有模块的权重形状；
 - 新增一个可训练层；
 - 例如 `MLP` 目标 `(2,16) -> (2,4)` 会同时给出：
   - `insert Linear(16, 8) adapter before fc1`
   - `fc1.in_features -> 16`
+- Conv 示例：`insert conv2d 1x1 adapter (4 -> 3) before conv`
 
-adapter 目前只支持 `Linear`；`Conv` 的 1x1 adapter 尚未实现。
+### 调用参数形状操作（风险 2–3）
+
+- `flatten(start_dim)`：在 Linear 调用前把高维输入展平；当从某个维度起、后面各维乘积等于
+  `in_features` 时生成；
+- `transpose(-1, -2)`：在 `matmul/bmm/mm` 调用前转置某个操作数；当转置后内维匹配时生成。
+
+例如：
+
+```python
+# 输入 (2, 8, 8)，fc 需要 64 维
+self.fc(x)                   # 改为 self.fc(x.flatten(1))
+
+# 输入 (2, 8, 4)，需要 x @ x
+torch.matmul(x, x)           # 改为 torch.matmul(x, x.transpose(-1, -2))
+```
 
 ## 搜索与验证
 
@@ -210,8 +229,8 @@ forward:2 if condition -> not (...)
 
 ## 已知限制
 
-1. **候选类型**：没有 `transpose/permute/flatten` 插入；没有 `Conv` adapter；
-   没有多层 adapter、投影层搜索。
+1. **候选类型**：没有 `permute/unsqueeze/squeeze/expand` 插入；没有多层 adapter、投影层搜索；
+   没有 BatchNorm/LayerNorm 以外的归一化模块参数。
 2. **动态切片不完整**：没有控制条件表达式的来源、循环条件来源、循环迭代号；
    输出不匹配时仍使用全部调用，不是严格切片。
 3. **符号目标候选推导有限**：模块维度/期望维度只有在目标条件下唯一确定时才能成为具体常量；

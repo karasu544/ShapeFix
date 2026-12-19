@@ -24,7 +24,7 @@ class ModuleEdit:
 
     kind: str
     module_path: str
-    new_value: int
+    new_value: int | tuple[int, ...]
     risk: int = 4
 
     def describe(self) -> str:
@@ -33,8 +33,16 @@ class ModuleEdit:
             "linear_out": "out_features",
             "conv_in": "in_channels",
             "conv_out": "out_channels",
+            "batchnorm_features": "num_features",
+            "layernorm_shape": "normalized_shape",
+            "embedding_dim": "embedding_dim",
         }.get(self.kind, self.kind)
-        return f"{self.module_path}.{attr} -> {self.new_value}"
+        value = (
+            "(" + ", ".join(str(v) for v in self.new_value) + ")"
+            if isinstance(self.new_value, tuple)
+            else str(self.new_value)
+        )
+        return f"{self.module_path}.{attr} -> {value}"
 
 
 @dataclass(frozen=True)
@@ -78,24 +86,46 @@ class GuardEdit:
 
 @dataclass(frozen=True)
 class AdapterEdit:
-    """在模块调用前插入一个新的 Linear adapter，保留原模块权重。"""
+    """在模块调用前插入一个 adapter，保留原模块权重。"""
 
     lineno: int
     col_offset: int
     module_path: str
     adapter_name: str
-    in_features: int
-    out_features: int
+    in_value: int
+    out_value: int
+    kind: str = "linear"
     risk: int = 3
 
     def describe(self) -> str:
-        return (
-            f"insert Linear({self.in_features}, {self.out_features}) adapter "
-            f"before {self.module_path}"
-        )
+        if self.kind == "linear":
+            adapter = f"Linear({self.in_value}, {self.out_value}) adapter"
+        else:
+            adapter = f"{self.kind} 1x1 adapter ({self.in_value} -> {self.out_value})"
+        return f"insert {adapter} before {self.module_path}"
 
 
-Edit = ModuleEdit | ViewEdit | GuardEdit | AdapterEdit
+@dataclass(frozen=True)
+class CallArgOpEdit:
+    """在某个调用参数前插入形状操作（flatten / transpose）。"""
+
+    lineno: int
+    col_offset: int
+    arg_index: int
+    op: str
+    arg: int | None = None
+    risk: int = 2
+
+    def describe(self) -> str:
+        where = f"forward:{self.lineno} arg {self.arg_index}"
+        if self.op == "flatten":
+            return f"{where} insert flatten({self.arg})"
+        if self.op == "transpose_last2":
+            return f"{where} insert transpose(-1, -2)"
+        return f"{where} insert {self.op}"
+
+
+Edit = ModuleEdit | ViewEdit | GuardEdit | AdapterEdit | CallArgOpEdit
 # 兼容旧名称
 Transform = Edit
 
@@ -214,6 +244,42 @@ def _apply_batch_minus_one(call: ast.Call) -> None:
     call.args = [size_call, neg_one]
 
 
+def apply_call_arg_edits(fdef: ast.FunctionDef, edits: list[CallArgOpEdit]) -> ast.FunctionDef:
+    new_fdef = copy.deepcopy(fdef)
+    by_site: dict[tuple[int, int], list[CallArgOpEdit]] = {}
+    for edit in edits:
+        by_site.setdefault((edit.lineno, edit.col_offset), []).append(edit)
+    for (lineno, col), site_edits in by_site.items():
+        call = find_call(new_fdef, lineno, col)
+        if call is None:
+            raise ValueError(f"找不到 forward:{lineno}:{col} 的调用")
+        for edit in site_edits:
+            if edit.arg_index >= len(call.args):
+                raise ValueError(f"forward:{lineno}:{col} 没有参数 {edit.arg_index}")
+            original = call.args[edit.arg_index]
+            if edit.op == "flatten":
+                start = edit.arg if edit.arg is not None else 1
+                replacement = ast.Call(
+                    func=ast.Attribute(value=original, attr="flatten", ctx=ast.Load()),
+                    args=[ast.Constant(value=start)],
+                    keywords=[],
+                )
+            elif edit.op == "transpose_last2":
+                replacement = ast.Call(
+                    func=ast.Attribute(value=original, attr="transpose", ctx=ast.Load()),
+                    args=[
+                        ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=1)),
+                        ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=2)),
+                    ],
+                    keywords=[],
+                )
+            else:
+                raise ValueError(f"未知的 CallArgOpEdit op: {edit.op}")
+            call.args[edit.arg_index] = replacement
+    ast.fix_missing_locations(new_fdef)
+    return new_fdef
+
+
 def _conflict(a: Edit, b: Edit) -> bool:
     if isinstance(a, ModuleEdit) and isinstance(b, ModuleEdit):
         return a.module_path == b.module_path and a.kind == b.kind and a.new_value != b.new_value
@@ -233,6 +299,12 @@ def _conflict(a: Edit, b: Edit) -> bool:
         if (a.lineno, a.col_offset) != (b.lineno, b.col_offset):
             return False
         return a != b
+    if isinstance(a, CallArgOpEdit) and isinstance(b, CallArgOpEdit):
+        if (a.lineno, a.col_offset) != (b.lineno, b.col_offset):
+            return False
+        if a.arg_index != b.arg_index:
+            return False
+        return a.op != b.op or a.arg != b.arg
     return False
 
 
@@ -278,25 +350,38 @@ def apply_view_edits(fdef: ast.FunctionDef, edits: list[ViewEdit]) -> ast.Functi
 # ---------------------------------------------------------------------------
 
 
-def _new_module(module: nn.Module, in_value: int | None, out_value: int | None) -> nn.Module:
+def _ref_tensor(module: nn.Module) -> torch.Tensor | None:
+    for attr in ("weight", "running_mean", "bias"):
+        value = getattr(module, attr, None)
+        if isinstance(value, torch.Tensor):
+            return value
+    return None
+
+
+def _with_ref_module(module: nn.Module, new_module: nn.Module) -> nn.Module:
+    ref = _ref_tensor(module)
+    if ref is not None:
+        return new_module.to(device=ref.device, dtype=ref.dtype)
+    return new_module
+
+
+def _new_module(module: nn.Module, values: dict[str, Any]) -> nn.Module:
     if isinstance(module, nn.Linear):
-        if in_value is not None:
-            module.in_features = in_value
-        if out_value is not None:
-            module.out_features = out_value
+        in_features = values.get("linear_in", module.in_features)
+        out_features = values.get("linear_out", module.out_features)
         new_linear = nn.Linear(
-            module.in_features, module.out_features, bias=module.bias is not None
+            int(in_features),
+            int(out_features),
+            bias=module.bias is not None,
         )
-        return new_linear.to(device=module.weight.device, dtype=module.weight.dtype)
+        return _with_ref_module(module, new_linear)
     if isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
-        if in_value is not None:
-            module.in_channels = in_value
-        if out_value is not None:
-            module.out_channels = out_value
-        cls = type(module)
+        in_channels = values.get("conv_in", module.in_channels)
+        out_channels = values.get("conv_out", module.out_channels)
+        conv_cls = type(module)
         kwargs: dict[str, Any] = {
-            "in_channels": module.in_channels,
-            "out_channels": module.out_channels,
+            "in_channels": int(in_channels),
+            "out_channels": int(out_channels),
             "kernel_size": module.kernel_size,
             "stride": module.stride,
             "padding": module.padding,
@@ -306,8 +391,48 @@ def _new_module(module: nn.Module, in_value: int | None, out_value: int | None) 
         }
         if hasattr(module, "padding_mode"):
             kwargs["padding_mode"] = module.padding_mode
-        new_conv = cls(**kwargs)
-        return new_conv.to(device=module.weight.device, dtype=module.weight.dtype)
+        new_conv = conv_cls(**kwargs)
+        return _with_ref_module(module, new_conv)
+    if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+        features = int(values.get("batchnorm_features", module.num_features))
+        bn_cls = type(module)
+        new_bn = bn_cls(
+            num_features=features,
+            eps=module.eps,
+            momentum=module.momentum,
+            affine=module.affine,
+            track_running_stats=module.track_running_stats,
+        )
+        return _with_ref_module(module, new_bn)
+    if isinstance(module, nn.LayerNorm):
+        shape = values.get("layernorm_shape", tuple(module.normalized_shape))
+        if isinstance(shape, int):
+            shape = (shape,)
+        shape = tuple(int(v) for v in shape)
+        kwargs_ln: dict[str, Any] = {
+            "eps": module.eps,
+            "elementwise_affine": module.elementwise_affine,
+        }
+        if hasattr(module, "bias"):
+            kwargs_ln["bias"] = module.bias is not None
+        try:
+            new_ln = nn.LayerNorm(shape, **kwargs_ln)
+        except TypeError:
+            kwargs_ln.pop("bias", None)
+            new_ln = nn.LayerNorm(shape, **kwargs_ln)
+        return _with_ref_module(module, new_ln)
+    if isinstance(module, nn.Embedding):
+        dim = int(values.get("embedding_dim", module.embedding_dim))
+        new_emb = nn.Embedding(
+            module.num_embeddings,
+            dim,
+            padding_idx=module.padding_idx,
+            max_norm=module.max_norm,
+            norm_type=module.norm_type,
+            scale_grad_by_freq=module.scale_grad_by_freq,
+            sparse=module.sparse,
+        )
+        return _with_ref_module(module, new_emb)
     raise ValueError(f"暂不支持修改 {type(module).__name__} 的维度参数")
 
 
@@ -328,20 +453,28 @@ def apply_module_edits(model: nn.Module, edits: list[ModuleEdit]) -> nn.Module:
 
 
 def _apply_module_edits_inplace(new_model: nn.Module, edits: list[ModuleEdit]) -> None:
-    grouped: dict[str, dict[str, int]] = {}
+    grouped: dict[str, dict[str, Any]] = {}
     for edit in edits:
         grouped.setdefault(edit.module_path, {})[edit.kind] = edit.new_value
     for path, values in grouped.items():
         module = new_model.get_submodule(path)
-        in_value = values.get("linear_in", values.get("conv_in"))
-        out_value = values.get("linear_out", values.get("conv_out"))
-        new_module = _new_module(module, in_value, out_value)
+        new_module = _new_module(module, values)
         _replace_submodule(new_model, path, new_module)
 
 
 def _apply_adapter_modules_inplace(new_model: nn.Module, edits: list[AdapterEdit]) -> None:
     for edit in edits:
-        adapter = nn.Linear(edit.in_features, edit.out_features, bias=False)
+        if edit.kind == "linear":
+            adapter: nn.Module = nn.Linear(edit.in_value, edit.out_value, bias=False)
+        elif edit.kind in ("conv1d", "conv2d", "conv3d"):
+            conv_cls = {
+                "conv1d": nn.Conv1d,
+                "conv2d": nn.Conv2d,
+                "conv3d": nn.Conv3d,
+            }[edit.kind]
+            adapter = conv_cls(edit.in_value, edit.out_value, kernel_size=1, bias=False)
+        else:
+            raise ValueError(f"未知 adapter kind: {edit.kind}")
         try:
             target = new_model.get_submodule(edit.module_path)
             weight = getattr(target, "weight", None)
@@ -359,6 +492,7 @@ def apply_edits(
     view_edits = [e for e in edits if isinstance(e, ViewEdit)]
     guard_edits = [e for e in edits if isinstance(e, GuardEdit)]
     adapter_edits = [e for e in edits if isinstance(e, AdapterEdit)]
+    call_arg_edits = [e for e in edits if isinstance(e, CallArgOpEdit)]
 
     if module_edits or adapter_edits:
         new_model = copy.deepcopy(model)
@@ -376,4 +510,6 @@ def apply_edits(
         new_fdef = apply_guard_edits(new_fdef, guard_edits)
     if adapter_edits:
         new_fdef = apply_adapter_edits(new_fdef, adapter_edits)
+    if call_arg_edits:
+        new_fdef = apply_call_arg_edits(new_fdef, call_arg_edits)
     return new_model, new_fdef

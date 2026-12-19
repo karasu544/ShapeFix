@@ -23,3 +23,78 @@ class LoopView(nn.Module):
         for _ in range(2):
             y = y.view(y.size(0), 16)
         return y
+
+
+class ConvModel(nn.Module):
+    """通道数不匹配的卷积。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(3, 8, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class BatchNormModel(nn.Module):
+    """BatchNorm 的 num_features 不匹配。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bn = nn.BatchNorm2d(8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.bn(x)
+
+
+class LayerNormModel(nn.Module):
+    """LayerNorm 的 normalized_shape 不匹配。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ln = nn.LayerNorm(8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.ln(x)
+
+
+class EmbeddingModel(nn.Module):
+    """Embedding 输出维度与后续 Linear 不匹配。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(10, 8)
+        self.fc = nn.Linear(16, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.emb(x)
+        return self.fc(y)
+
+
+class EmbeddingOutModel(nn.Module):
+    """Embedding 输出维度与期望输出不匹配。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(10, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.emb(x)
+
+
+class FlattenLinear(nn.Module):
+    """Linear 前需要 flatten 的模型。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(64, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x)
+
+
+class TransposeMatMul(nn.Module):
+    """matmul 内维不匹配的模型。"""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x, x)

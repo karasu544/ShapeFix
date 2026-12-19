@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from examples.control_flow import IfModel
 from examples.mlp import MLP
-from examples.repair import LoopView, TwoBranchView
+from examples.repair import FlattenLinear, LoopView, TwoBranchView
 
 from shapefix.repair.synthesis import repair_model
 from shapefix.repair.target import RepairSpec, SymbolicTarget
@@ -59,3 +59,15 @@ def test_symbolic_two_branch() -> None:
     assert result.status == "repaired"
     assert result.candidates
     assert result.candidates[0].cost == 2
+
+
+def test_symbolic_flatten_before_linear() -> None:
+    target = SymbolicTarget(
+        ("B", "S", "H"),
+        condition="S == 8 and H == 8",
+        expected_tokens=("B", "4"),
+    )
+    result = _repair(FlattenLinear(), target)
+    assert result.status == "repaired"
+    texts = [text for group in _edit_texts(result) for text in group]
+    assert any("insert flatten(1)" in text for text in texts)
