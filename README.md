@@ -171,6 +171,23 @@ shapefix repair examples/repair.py:TwoBranchView `
 符号目标用 Z3 验证所有目标可达路径。任何原本通过的测试被破坏、出现新错误或输出不符合期望，
 候选都会被拒绝。候选按编辑数和语义风险排序。支持 `--json`、`--max-edits`、`--target-condition`。
 
+自定义子模块和辅助方法：
+
+```python
+return self.encoder(x)          # 自定义 nn.Module
+return self._forward_impl(x)    # 辅助方法
+```
+
+阶段一只内联直线代码（无分支/循环、一个末尾 `return`）：
+- 内层模块路径会带前缀，例如 `encoder.fc`，因此内层模块参数维度可以修改；
+- 调用方的 `if` guard 候选仍可使用；
+- 不支持在内层生成 `view/guard/adapter/flatten/transpose` 编辑，也不支持分支、循环、多 return、递归和动态循环。
+
+```powershell
+shapefix repair examples/repair.py:CustomModuleModel --target-shape 2,16 --expected-output 2,4
+# encoder.fc.in_features -> 16
+```
+
 详细介绍和限制见 [docs/repair.md](docs/repair.md)。当前没有实现的包括动态循环/循环边界修改、
 `permute/unsqueeze/squeeze/expand` 插入、频谱排序、Delta Debugging 最小化等。
 

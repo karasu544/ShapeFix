@@ -136,6 +136,7 @@ class ControlOrigin:
     col_offset: int
     branch: str | None = None
     deps: tuple[int, ...] = ()
+    inlined: bool = False
 
 
 @dataclass
@@ -156,6 +157,7 @@ class CallRecord:
     data_deps: tuple[int, ...] = ()
     control_origins: tuple[ControlOrigin, ...] = ()
     loop_stack: tuple[LoopContext, ...] = ()
+    inlined: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -163,26 +165,74 @@ class CallRecord:
 # ---------------------------------------------------------------------------
 
 
-def _get_forward(model: nn.Module) -> tuple[ast.FunctionDef, dict[str, Any]]:
-    func = getattr(model, "forward", None)
-    if func is None:
-        raise UnsupportedError("模型没有 forward 方法")
+def _get_callable_ast(func: Any, label: str) -> tuple[ast.FunctionDef, dict[str, Any]]:
     target = getattr(func, "__func__", func)
     globals_ = getattr(target, "__globals__", {})
     try:
         src = inspect.getsource(func)
     except (OSError, TypeError) as exc:
-        raise UnsupportedError("无法读取 forward 源码") from exc
+        raise UnsupportedError(f"无法读取 {label} 源码") from exc
     try:
         tree = ast.parse(textwrap.dedent(src))
     except SyntaxError as exc:
-        raise UnsupportedError("forward 源码解析失败") from exc
+        raise UnsupportedError(f"{label} 源码解析失败") from exc
     fdef = next(
         (n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None
     )
     if fdef is None or not isinstance(fdef, ast.FunctionDef):
-        raise UnsupportedError("找不到 forward 定义")
+        raise UnsupportedError(f"找不到 {label} 定义")
     return fdef, globals_
+
+
+def _is_straight_line_function(fdef: ast.FunctionDef) -> bool:
+    """阶段一限制：单基本块、没有分支/循环、只有一个末尾 return。"""
+    returns = [node for node in ast.walk(fdef) if isinstance(node, ast.Return)]
+    if len(returns) != 1:
+        return False
+    if not fdef.body or fdef.body[-1] is not returns[0]:
+        return False
+    forbidden = (
+        ast.If,
+        ast.For,
+        ast.While,
+        ast.AsyncFor,
+        ast.Try,
+        ast.Raise,
+        ast.Break,
+        ast.Continue,
+        ast.IfExp,
+        ast.Yield,
+        ast.YieldFrom,
+        ast.Await,
+        ast.Lambda,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+    )
+    for node in ast.walk(fdef):
+        if node is fdef:
+            continue
+        if isinstance(node, forbidden):
+            return False
+    return True
+
+
+def _is_user_forward(module: nn.Module) -> bool:
+    forward = getattr(type(module), "forward", None)
+    module_name = getattr(forward, "__module__", "") or ""
+    return not module_name.startswith(("torch.", "torchvision."))
+
+
+def _is_user_method(method: Any) -> bool:
+    target = getattr(method, "__func__", method)
+    module_name = getattr(target, "__module__", "") or ""
+    return not module_name.startswith(("torch.", "torchvision.", "builtins."))
+
+
+def _get_forward(model: nn.Module) -> tuple[ast.FunctionDef, dict[str, Any]]:
+    func = getattr(model, "forward", None)
+    if func is None:
+        raise UnsupportedError("模型没有 forward 方法")
+    return _get_callable_ast(func, "forward")
 
 
 def has_control_flow(model: nn.Module) -> bool:
@@ -214,6 +264,9 @@ class _Interpreter:
         self.value_origins: dict[int, int] = {}
         self.expr_deps: dict[int, tuple[int, ...]] = {}
         self._origin_keepalive: list[Any] = []
+        self.inlining_depth = 0
+        self.max_inlining_depth = 8
+        self.call_stack: list[tuple[int, int]] = []
 
     # ---------- 基础 ----------
 
@@ -330,6 +383,126 @@ class _Interpreter:
             else:
                 raise UnsupportedError(f"缺少输入 {a.arg} 的形状规格")
         self.input_names = tuple(names[: len(inputs)])
+
+    def _bind_call_args(
+        self,
+        fdef: ast.FunctionDef,
+        state: _State,
+        self_obj: Any,
+        args: list[Any],
+        kwargs: dict[str, Any],
+        label: str,
+    ) -> None:
+        fargs = fdef.args
+        if fargs.vararg is not None or fargs.kwarg is not None:
+            raise UnsupportedError(f"{label} 不支持 *args/**kwargs")
+        params = [*fargs.posonlyargs, *fargs.args]
+        if not params:
+            raise UnsupportedError(f"{label} 缺少 self 参数")
+        posonly_names = {param.arg for param in fargs.posonlyargs}
+        state.env = {params[0].arg: self_obj}
+        positional_params = params[1:]
+        if len(args) > len(positional_params):
+            raise UnsupportedError(f"{label} 传入参数过多")
+        for param, value in zip(positional_params, args, strict=False):
+            state.env[param.arg] = value
+        remaining = dict(kwargs)
+        default_map: dict[str, ast.expr] = {}
+        if fargs.defaults:
+            for param, default in zip(
+                positional_params[-len(fargs.defaults) :],
+                fargs.defaults,
+                strict=True,
+            ):
+                default_map[param.arg] = default
+        for param in positional_params:
+            if param.arg in state.env:
+                if param.arg in remaining:
+                    raise UnsupportedError(f"{label} 参数 {param.arg} 重复传入")
+                continue
+            if param.arg in remaining:
+                if param.arg in posonly_names:
+                    raise UnsupportedError(f"{label} 位置参数 {param.arg} 不能按关键字传入")
+                state.env[param.arg] = remaining.pop(param.arg)
+                continue
+            if param.arg in default_map:
+                state.env[param.arg] = self.eval_expr(default_map[param.arg], state)
+                continue
+            raise UnsupportedError(f"{label} 缺少参数 {param.arg}")
+        for param, kw_default in zip(fargs.kwonlyargs, fargs.kw_defaults, strict=True):
+            if param.arg in remaining:
+                state.env[param.arg] = remaining.pop(param.arg)
+                continue
+            if kw_default is not None:
+                state.env[param.arg] = self.eval_expr(kw_default, state)
+                continue
+            raise UnsupportedError(f"{label} 缺少关键字参数 {param.arg}")
+        if remaining:
+            unknown = next(iter(remaining))
+            raise UnsupportedError(f"{label} 不支持参数 {unknown}")
+
+    def _execute_callable(
+        self,
+        func: Any,
+        self_obj: nn.Module,
+        args: list[Any],
+        kwargs: dict[str, Any],
+        state: _State,
+        *,
+        label: str,
+    ) -> Any:
+        """阶段一：内联直线代码的自定义模块/辅助方法。"""
+        fdef, globals_ = _get_callable_ast(func, label)
+        if not _is_straight_line_function(fdef):
+            raise UnsupportedError(f"{label} 含分支/循环或不是单 return，阶段一暂不支持")
+        function = getattr(func, "__func__", func)
+        key = (id(function), id(self_obj))
+        if key in self.call_stack:
+            raise UnsupportedError(f"{label} 递归调用暂不支持")
+        if len(self.call_stack) >= self.max_inlining_depth:
+            raise UnsupportedError("自定义模块/辅助方法内联层级过深")
+        base_path = self.module_paths.get(id(self_obj))
+        if base_path is None:
+            raise UnsupportedError("无法定位内联模块的模块路径")
+        sub_paths: dict[int, str] = {}
+        for name, module in self_obj.named_modules():
+            if name:
+                sub_paths[id(module)] = f"{base_path}.{name}" if base_path else name
+            else:
+                sub_paths[id(module)] = base_path
+        old_model = self.model
+        old_paths = self.module_paths
+        old_globals = self.globals
+        old_site = self.current_site
+        old_env = state.env
+        old_returned = state.returned
+        old_output = state.output
+        old_control = state.control
+        self.call_stack.append(key)
+        self.inlining_depth += 1
+        self.model = self_obj
+        self.module_paths = {**self.module_paths, **sub_paths}
+        self.globals = globals_
+        try:
+            self._bind_call_args(fdef, state, self_obj, args, kwargs, label)
+            states = self.exec_stmts(fdef.body, state)
+            if len(states) != 1:
+                raise UnsupportedError(f"{label} 展开后产生多条路径，阶段一暂不支持")
+            result_state = states[0]
+            if not result_state.returned:
+                raise UnsupportedError(f"{label} 没有 return，阶段一暂不支持")
+            return result_state.output
+        finally:
+            self.call_stack.pop()
+            self.inlining_depth -= 1
+            self.model = old_model
+            self.module_paths = old_paths
+            self.globals = old_globals
+            self.current_site = old_site
+            state.env = old_env
+            state.returned = old_returned
+            state.output = old_output
+            state.control = old_control
 
     # ---------- 语句执行 ----------
 
@@ -493,12 +666,26 @@ class _Interpreter:
             true_s = state.clone()
             true_s.pc.append(c)
             true_s.control_origins.append(
-                ControlOrigin("if", stmt.lineno, stmt.col_offset, "then", deps)
+                ControlOrigin(
+                    "if",
+                    stmt.lineno,
+                    stmt.col_offset,
+                    "then",
+                    deps,
+                    self.inlining_depth > 0,
+                )
             )
             false_s = state.clone()
             false_s.pc.append(_negate(c))
             false_s.control_origins.append(
-                ControlOrigin("if", stmt.lineno, stmt.col_offset, "else", deps)
+                ControlOrigin(
+                    "if",
+                    stmt.lineno,
+                    stmt.col_offset,
+                    "else",
+                    deps,
+                    self.inlining_depth > 0,
+                )
             )
             out: list[_State] = []
             if self._feasible(true_s.pc):
@@ -515,6 +702,7 @@ class _Interpreter:
                     stmt.col_offset,
                     "then" if bool(test) else "else",
                     deps,
+                    self.inlining_depth > 0,
                 )
             )
             return self.exec_stmts(branch, state)
@@ -587,7 +775,14 @@ class _Interpreter:
                     continue
                 body_s = s.clone()
                 loop_context = LoopContext("while", stmt.lineno, stmt.col_offset, iters - 1)
-                while_origin = ControlOrigin("while", stmt.lineno, stmt.col_offset, "true", deps)
+                while_origin = ControlOrigin(
+                    "while",
+                    stmt.lineno,
+                    stmt.col_offset,
+                    "true",
+                    deps,
+                    self.inlining_depth > 0,
+                )
                 body_s.loop_stack.append(loop_context)
                 body_s.control_origins.append(while_origin)
                 body_states = self.exec_stmts(stmt.body, body_s)
@@ -972,6 +1167,15 @@ class _Interpreter:
             target = getattr(base, attr, None)
             if isinstance(target, nn.Module):
                 return self.call_module(target, args, kwargs, state)
+            if inspect.ismethod(target) and _is_user_method(target):
+                return self._execute_callable(
+                    target,
+                    base,
+                    args,
+                    kwargs,
+                    state,
+                    label=f"{type(base).__name__}.{attr}",
+                )
             raise UnsupportedError(f"不支持的模块方法调用: {type(base).__name__}.{attr}")
         if isinstance(base, AbsTensor):
             return self.call_op(attr, [base, *args], kwargs, state)
@@ -992,6 +1196,16 @@ class _Interpreter:
     ) -> Any:
         if isinstance(func, nn.Module):
             return self.call_module(func, args, kwargs, state)
+        owner = getattr(func, "__self__", None)
+        if inspect.ismethod(func) and isinstance(owner, nn.Module) and _is_user_method(func):
+            return self._execute_callable(
+                func,
+                owner,
+                args,
+                kwargs,
+                state,
+                label=f"{type(owner).__name__}.{getattr(func, '__name__', 'method')}",
+            )
         name = getattr(func, "__name__", None)
         if name == "range":
             ints = [self._int_value(a) for a in args]
@@ -1067,6 +1281,23 @@ class _Interpreter:
         self, module: nn.Module, args: list[Any], kwargs: dict[str, Any], state: _State
     ) -> Any:
         cls = type(module).__name__
+        if cls in MODULE_OPS:
+            op = MODULE_OPS[cls]
+            return self.call_op(op, args, kwargs, state, module=module)
+        if _is_user_forward(module):
+            try:
+                fdef, _ = _get_callable_ast(module.forward, f"{cls}.forward")
+            except UnsupportedError:
+                fdef = None
+            if fdef is not None and _is_straight_line_function(fdef):
+                return self._execute_callable(
+                    module.forward,
+                    module,
+                    args,
+                    kwargs,
+                    state,
+                    label=f"{cls}.forward",
+                )
         op = MODULE_OPS.get(cls, cls)
         return self.call_op(op, args, kwargs, state, module=module)
 
@@ -1150,6 +1381,7 @@ class _Interpreter:
                 data_deps=deps,
                 control_origins=tuple(state.control_origins),
                 loop_stack=tuple(state.loop_stack),
+                inlined=self.inlining_depth > 0,
             )
         )
         self._register_origins(value, record_id)

@@ -142,6 +142,53 @@ shapefix repair examples/control_flow.py:IfModel `
 当前仍然不是完整程序切片：没有为赋值、返回、表达式、分支/循环条件建立统一的语句级事件节点；
 循环上下文已记录但候选生成还不会针对单个迭代生成不同的源码编辑；条件表达式内部的常量/比较符也不能直接作为候选。
 
+## 自定义模块与辅助方法的受限内联
+
+阶段一支持分析以下调用：
+
+```python
+return self.encoder(x)
+return self._forward_impl(x)
+```
+
+条件：
+
+- `self.encoder` 是自定义 `nn.Module`，其 `forward` 是用户 Python 代码；
+- `self._forward_impl` 是用户定义的辅助方法；
+- 被内联函数必须是直线代码：没有 `if/for/while/IfExp/try/raise/yield/lambda/嵌套函数`；
+- 只有一个 `return`，且位于函数体最后；
+- 参数支持位置参数、关键字参数和默认值，不支持 `*args/**kwargs`；
+- 递归、内联层级过深会拒绝。
+
+内联后：
+
+- 记录的 `module_path` 带前缀，例如自定义模块内部的 `linear` 变成 `encoder.fc`；
+- `CallRecord.inlined=True`，`ControlOrigin.inlined=True` 用于区分内联来源；
+- 内层模块的参数维度修改仍可生成，例如 `encoder.fc.in_features`；
+- 调用方 `if` 产生的 guard 候选仍然保留；
+- 内层模块的 module path 可以继续被 `ModuleEdit` 使用。
+
+阶段一不支持：
+
+- 自定义模块/辅助方法内部的分支、循环、多个 return、路径敏感展开；
+- 自定义模块/辅助方法内部的 `view`、guard、`flatten/transpose`、adapter 等源码编辑；
+- `torch`/`torchvision` 内置模块或方法的展开；
+- 独立函数、闭包、递归函数；
+- 动态循环和循环边界修改。
+
+含分支/循环的自定义模块当前退回为未建模算子；含分支/循环的辅助方法报 unsupported。
+示例：
+
+```powershell
+shapefix repair examples/repair.py:CustomModuleModel `
+  --target-shape 2,16 --expected-output 2,4
+# encoder.fc.in_features -> 16
+
+shapefix repair examples/repair.py:HelperModel `
+  --target-shape 2,16 --expected-output 2,4
+# fc.in_features -> 16
+```
+
 ## 候选类型
 
 ### 模块维度修改（风险 4）
@@ -304,6 +351,7 @@ forward:2 if condition -> not (...)
 8. **不写回源文件**：只在内存副本上验证，CLI 输出编辑描述，不生成源码 patch。
 9. **验证是形状分析验证**，不做 eager 数值执行；遇到未知算子会判定候选不通过。
 10. **搜索不完备**：候选集、编辑数和候选验证次数都有上限；`not_found` 只表示范围内没找到。
-11. **自定义子模块/辅助函数不展开**，沿用 AST 前端限制。
+11. **自定义子模块/辅助方法仅支持阶段一直线内联**：要求无分支/循环、单 return；
+    只支持内层模块参数修改，不支持内部 view/guard/adapter；库模块/方法、独立函数、递归和动态循环不支持。
 12. **未实现**：频谱/分支覆盖可疑度排序、Delta Debugging/ProbDD 编辑集最小化、
     算法式调试的交互消歧。

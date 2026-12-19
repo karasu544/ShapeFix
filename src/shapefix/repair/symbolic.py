@@ -349,7 +349,7 @@ def _generate_symbolic_edits(
             allowed_ids = {record.record_id for record in records}
             controls = [origin for record in records for origin in record.control_origins]
         for origin in controls:
-            if origin.kind == "if":
+            if origin.kind == "if" and not origin.inlined:
                 edits.add(GuardEdit(origin.lineno, origin.col_offset))
 
         output = path.trace.contract.output
@@ -357,7 +357,7 @@ def _generate_symbolic_edits(
         for index, record in enumerate(records):
             if record.record_id not in allowed_ids or record.unknown:
                 continue
-            if record.op in ("view", "reshape"):
+            if record.op in ("view", "reshape") and not record.inlined:
                 edits.update(_symbolic_view_candidates(record, fdef, None, path.assumptions, nvars))
                 for option in path.expected_options:
                     for view_edit in _symbolic_view_candidates(
@@ -366,7 +366,8 @@ def _generate_symbolic_edits(
                         if view_edit.kind == "constant_value":
                             edits.add(view_edit)
             if record.op in ("matmul", "bmm", "mm"):
-                edits.update(_matmul_transpose_symbolic(record, fdef, path.assumptions, nvars))
+                if not record.inlined:
+                    edits.update(_matmul_transpose_symbolic(record, fdef, path.assumptions, nvars))
                 continue
             if record.module_path is None:
                 continue
@@ -385,7 +386,11 @@ def _generate_symbolic_edits(
                     )
                     if value is not None and value != module.in_features:
                         edits.add(ModuleEdit("linear_in", record.module_path, value))
-                        if record.lineno is not None and record.col_offset is not None:
+                        if (
+                            not record.inlined
+                            and record.lineno is not None
+                            and record.col_offset is not None
+                        ):
                             call = find_call(fdef, record.lineno, record.col_offset)
                             if call is not None and call.args:
                                 edits.add(
@@ -404,6 +409,7 @@ def _generate_symbolic_edits(
                     if (
                         input_shape
                         and len(input_shape) > 2
+                        and not record.inlined
                         and record.lineno is not None
                         and record.col_offset is not None
                     ):
@@ -460,7 +466,11 @@ def _generate_symbolic_edits(
                     )
                     if value is not None and value != module.in_channels:
                         edits.add(ModuleEdit("conv_in", record.module_path, value))
-                        if record.lineno is not None and record.col_offset is not None:
+                        if (
+                            not record.inlined
+                            and record.lineno is not None
+                            and record.col_offset is not None
+                        ):
                             call = find_call(fdef, record.lineno, record.col_offset)
                             if call is not None and call.args:
                                 conv_kind = {

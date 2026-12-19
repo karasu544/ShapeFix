@@ -123,3 +123,41 @@ class BranchLinear(nn.Module):
         if x.shape[1] > 8:
             return self.fc_big(x)
         return self.fc_small(x)
+
+
+class CustomBlock(nn.Module):
+    """阶段一可内联的直线自定义子模块。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 4)
+        self.act = nn.ReLU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.fc(x)
+        return self.act(h)
+
+
+class CustomModuleModel(nn.Module):
+    """调用自定义子模块的模型。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = CustomBlock()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.encoder(x)
+
+
+class HelperModel(nn.Module):
+    """通过辅助方法转发计算。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 4)
+
+    def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._forward_impl(x)

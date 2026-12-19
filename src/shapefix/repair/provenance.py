@@ -34,12 +34,18 @@ def dynamic_backward_slice(records: list[CallRecord], start_record_ids: set[int]
             stack.extend(origin.deps)
     ordered = sorted(selected.values(), key=lambda record: record.record_id)
     origins: list[ControlOrigin] = []
-    seen: set[tuple[int, int, str | None, tuple[int, ...]]] = set()
+    seen: set[tuple[int, int, str | None, tuple[int, ...], bool]] = set()
     loop_contexts: list[LoopContext] = []
     seen_loops: set[tuple[str, int, int, int]] = set()
     for record in ordered:
         for origin in record.control_origins:
-            control_key = (origin.lineno, origin.col_offset, origin.branch, origin.deps)
+            control_key = (
+                origin.lineno,
+                origin.col_offset,
+                origin.branch,
+                origin.deps,
+                origin.inlined,
+            )
             if control_key not in seen:
                 seen.add(control_key)
                 origins.append(origin)

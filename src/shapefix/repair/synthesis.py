@@ -395,16 +395,17 @@ def _generate_edits(
                 origin for record in diag.records for origin in record.control_origins
             ]
         for origin in control_origins:
-            if origin.kind == "if":
+            if origin.kind == "if" and not origin.inlined:
                 edits.add(GuardEdit(origin.lineno, origin.col_offset))
 
         for index, record in enumerate(diag.records):
             if record.record_id not in allowed_ids or record.unknown:
                 continue
-            if record.op in ("view", "reshape"):
+            if record.op in ("view", "reshape") and not record.inlined:
                 edits.update(_view_candidates(record, fdef, test.expected_output))
             if record.op in ("matmul", "bmm", "mm"):
-                edits.update(_matmul_transpose_candidates(record, fdef))
+                if not record.inlined:
+                    edits.update(_matmul_transpose_candidates(record, fdef))
                 continue
             if record.module_path is None:
                 continue
@@ -420,7 +421,11 @@ def _generate_edits(
                         actual = _const_dim(input_shape[-1])
                         if actual is not None and actual != module.in_features:
                             edits.add(ModuleEdit("linear_in", record.module_path, actual))
-                            if record.lineno is not None and record.col_offset is not None:
+                            if (
+                                not record.inlined
+                                and record.lineno is not None
+                                and record.col_offset is not None
+                            ):
                                 call = find_call(fdef, record.lineno, record.col_offset)
                                 if call is not None and call.args:
                                     edits.add(
@@ -440,6 +445,7 @@ def _generate_edits(
                     if (
                         input_shape
                         and len(input_shape) > 2
+                        and not record.inlined
                         and record.lineno is not None
                         and record.col_offset is not None
                     ):
@@ -479,7 +485,11 @@ def _generate_edits(
                         actual = _const_dim(input_shape[1])
                         if actual is not None and actual != module.in_channels:
                             edits.add(ModuleEdit("conv_in", record.module_path, actual))
-                            if record.lineno is not None and record.col_offset is not None:
+                            if (
+                                not record.inlined
+                                and record.lineno is not None
+                                and record.col_offset is not None
+                            ):
                                 call = find_call(fdef, record.lineno, record.col_offset)
                                 if call is not None and call.args:
                                     conv_kind = {

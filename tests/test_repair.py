@@ -7,9 +7,11 @@ from examples.mlp import MLP, BadMLP
 from examples.repair import (
     BatchNormModel,
     ConvModel,
+    CustomModuleModel,
     EmbeddingModel,
     EmbeddingOutModel,
     FlattenLinear,
+    HelperModel,
     LayerNormModel,
     LoopView,
     TransposeMatMul,
@@ -172,6 +174,34 @@ def test_transpose_before_matmul() -> None:
     assert result.status == "repaired"
     texts = [text for group in _edit_texts(result) for text in group]
     assert any("arg 1 insert transpose(-1, -2)" in text for text in texts)
+
+
+def test_custom_submodule_inlining() -> None:
+    result = _repair(CustomModuleModel(), [ShapeTest((2, 16), (2, 4))])
+    assert result.status == "repaired"
+    descriptions = {tuple(group) for group in _edit_texts(result)}
+    assert ("encoder.fc.in_features -> 16",) in descriptions
+    assert not any("adapter" in text for group in _edit_texts(result) for text in group)
+
+    spec = build_spec(["2,16"], make_example_inputs(["2,16"]))
+    _, records = analyze_ast(CustomModuleModel(), spec)
+    linear = next(record for record in records if record.op == "linear")
+    assert linear.module_path == "encoder.fc"
+    assert linear.inlined
+
+
+def test_helper_method_inlining() -> None:
+    result = _repair(HelperModel(), [ShapeTest((2, 16), (2, 4))])
+    assert result.status == "repaired"
+    descriptions = {tuple(group) for group in _edit_texts(result)}
+    assert ("fc.in_features -> 16",) in descriptions
+    assert not any("adapter" in text for group in _edit_texts(result) for text in group)
+
+    spec = build_spec(["2,16"], make_example_inputs(["2,16"]))
+    _, records = analyze_ast(HelperModel(), spec)
+    linear = next(record for record in records if record.op == "linear")
+    assert linear.module_path == "fc"
+    assert linear.inlined
 
 
 def test_multi_input_shape_test() -> None:
