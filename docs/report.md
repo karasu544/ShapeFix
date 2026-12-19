@@ -68,6 +68,8 @@ Python 模型
 
 ### 2.1 整体工作流程
 
+本节先给出端到端工作流程概览，后续第 3–6 节再展开抽象域、前端、契约和修复细节。
+
 ShapeFix 的端到端流程可以分为输入、前端选择、符号化、抽象解释、契约/诊断、修复搜索和独立评测几个阶段。
 
 | 阶段 | 输入 | 关键动作 | 输出 |
@@ -80,7 +82,7 @@ ShapeFix 的端到端流程可以分为输入、前端选择、符号化、抽�
 
 具体过程如下。
 
-#### 第 0 步：模型和输入
+#### 准备：模型和输入
 
 用户通过 CLI 指定模型类和形状，例如：
 
@@ -254,7 +256,7 @@ class MLP(nn.Module):
 1. 具体测试被转换成 `SymbolicSpec`；
 2. AST 分析执行 `fc1` 时发现最后一维 16 与 `in_features=8` 不匹配；
 3. 记录 `fc1` 错误，继续传播后续节点；
-4. 切片从 `fc1` 错误记录反向定位，并切到生产者关系；
+4. 切片从 `fc1` 错误记录反向定位，并保留相关数据/控制依赖；
 5. 生成候选：
    - 在 `fc1` 前插入 `Linear(16,8)` adapter；
    - 将 `fc1.in_features` 改为 16；
@@ -270,7 +272,7 @@ candidates:
   2. fc1.in_features -> 16  (cost=1, risk=4)
 ```
 
-这展示了一个关键点：**分析和候选生成使用同一套 AST 语义，但候选最终仍要重新经过完整验证。**
+
 
 ### 2.3 评测工作流程
 
@@ -400,11 +402,12 @@ path 2:
 
 - `op`、模块路径、输入/输出形状和错误约束；
 - `data_deps`：输入形状或值的来源；
-- `control_origins`：当前路径经过的 `if/while`，包括条件表达式的数据来源；
+- `control_origins`：当前路径经过的 `if/while`，其中 `ControlOrigin.deps` 记录条件表达式的数据来源；
 - `loop_stack`：循环类型和迭代号；
 - `inlined`：是否来自受限内联；
-- `output_deps`：最终返回值的来源；
 - 源码行列号。
+
+每条最终路径的 `PathTrace` 还包含 `output_deps`，记录 `return` 输出值来自哪些调用。
 
 形状算术、比较、属性访问和 `getitem` 的来源会传播到相关值上。
 `dynamic_backward_slice` 从失败调用或输出来源出发：
@@ -472,7 +475,7 @@ path 2:
 
 - 具体目标：检查所有形状测试；
 - 符号目标：检查所有目标可达路径上的前置条件和输出；
-- 原本来通过的测试不能被破坏；
+- 原本通过的测试不能被破坏；
 - 出现新错误或未知算子的候选会被拒绝。
 
 修复输出是候选而非唯一正确答案。
@@ -682,16 +685,74 @@ ShapeFix 当前已经形成：
 case、6 个 challenge case 和 4 个 boundary case 展示了能力与边界。主要限制集中在真实模型覆盖、
 形状变换候选的完整性、动态控制流、源码写回和更大规模的系统评测上。
 
-## 复现
+## 13. 运行环境与依赖
+
+### 13.1 已验证环境
+
+当前实现和评测在以下环境中验证：
+
+- 操作系统：Windows
+- Python：3.13.2
+- PyTorch：2.15.0+cpu
+- z3-solver：5.5.0
+- numpy：2.5.5
+- rich：15.0.0
+
+项目要求 Python >= 3.11。安装说明同时提供了 Windows 和 Linux/macOS 的虚拟环境命令；
+当前 30 个评测 case 和耗时数据均在 CPU 环境中产生，未在 GPU 上进行验证。
+
+### 13.2 依赖
+
+核心运行依赖：
+
+- `torch >= 2.3`
+- `z3-solver >= 4.12`
+- `numpy >= 1.26`
+- `rich >= 13.0`
+
+开发与测试依赖：
+
+- `pytest`
+- `hypothesis`
+- `ruff`
+- `mypy`
+- `sympy`
+
+完整依赖列表，包括项目声明中的其它运行和可选依赖，见根目录的 `pyproject.toml`。
+
+### 13.3 安装
+
+Windows PowerShell：
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+```
 
+Linux / macOS：
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+## 14. 复现
+
+```powershell
 pytest
 ruff check src tests
 mypy
 shapefix eval
 shapefix eval --json
 ```
+
+单独运行功能示例：
+
+```powershell
+shapefix contract examples/mlp.py:MLP --input-shape B,D
+shapefix repair examples/mlp.py:MLP --target-shape 2,16 --expected-output 2,4
+```
+
+报告中的评测耗时受机器和当前负载影响，结果数值以 `shapefix eval` 的实际输出为准。
