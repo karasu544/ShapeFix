@@ -210,7 +210,7 @@ shapefix eval --json
 shapefix eval --top-k 3
 ```
 
-当前第一批包含 10 个 case，覆盖 5 类当前支持的注入：
+当前主 benchmark 包含 20 个 case，覆盖 5 类当前支持的注入：
 
 - `Linear.in_features`；
 - `Conv.in_channels`；
@@ -230,20 +230,20 @@ shapefix eval --top-k 3
 当前首批结果：
 
 ```
-cases: 10
-correct models pass: 10/10
-injected failures: 10/10
-buggy detection TPR: 10/10
-correct-model false positives FPR: 0/10
-shape-level repaired: 10/10
-eager top-1: 10/10
-eager top-3: 10/10
+cases: 20
+correct models pass: 20/20
+injected failures: 20/20
+buggy detection TPR: 20/20
+correct-model false positives FPR: 0/20
+shape-level repaired: 20/20
+eager top-1: 20/20
+eager top-3: 20/20
 ```
 
 此外 `shapefix eval` 还会单独运行：
 
-- 3 个 challenge case：需要 2 个编辑的两个 case 修复成功，需要 3 个编辑的 case
-  在默认 `max_edits=2` 下返回 `not_found`，top-1/top-3 均为 2/3；
+- 6 个 challenge case：其中 4 个需要 2 个编辑的 case 修复成功，2 个需要 3 个编辑的 case
+  在默认 `max_edits=2` 下返回 `not_found`，top-1/top-3 均为 4/6；
 - 4 个 boundary case：当前 4 个都按预期返回 `not_found`。
 
 这些 suite 不计入主 top-1/top-k 分母。
@@ -259,7 +259,7 @@ eager top-3: 10/10
 | 自定义子模块/辅助方法受限内联 | 已实现 |
 | 形状契约推断、示例输入与 JSON 输出 | 已实现 |
 | 具体/符号目标修复、多目标、provenance 切片 | 已实现 |
-| bug 注入与 eager 修复评测 | 已实现（主 benchmark 10 + challenge 3 + boundary 4） |
+| bug 注入与 eager 修复评测 | 已实现（主 benchmark 20 + challenge 6 + boundary 4） |
 
 ## 设计约定
 

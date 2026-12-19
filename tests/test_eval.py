@@ -26,7 +26,7 @@ def test_benchmark_smoke() -> None:
 
 def test_benchmark_all_cases() -> None:
     results, summary = evaluate_benchmark()
-    assert len(results) == 10
+    assert len(results) == 20
     assert summary["correct_ok"] == len(results)
     assert summary["buggy_fails"] == len(results)
     assert summary["shape_repaired"] == len(results)
@@ -47,10 +47,10 @@ def test_boundary_cases() -> None:
 
 
 def test_challenge_cases() -> None:
-    assert len(build_challenge_cases()) == 3
+    assert len(build_challenge_cases()) == 6
     results, summary = evaluate_challenge()
     assert summary["cases"] == len(results)
-    assert summary["statuses"] == {"repaired": 2, "not_found": 1}
-    assert summary["top1"] == 2
-    assert summary["topk"] == 2
-    assert summary["handled"] == 3
+    assert summary["statuses"] == {"repaired": 4, "not_found": 2}
+    assert summary["top1"] == 4
+    assert summary["topk"] == 4
+    assert summary["handled"] == 6

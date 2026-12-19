@@ -10,8 +10,8 @@ shapefix eval --top-k 3
 
 当前 `shapefix eval` 包含三组：
 
-- 主 benchmark：10 个能力对齐的单 bug case；
-- challenge suite：3 个需要多个编辑的 case；
+- 主 benchmark：20 个能力对齐的单 bug case；
+- challenge suite：6 个需要多个编辑的 case；
 - boundary suite：4 个当前能力边界之外的 case。
 
 当前 case、注入类型和指标见 [docs/eval.md](../docs/eval.md)。

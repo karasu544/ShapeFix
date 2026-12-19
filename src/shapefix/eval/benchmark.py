@@ -183,6 +183,103 @@ class _TwoBranchBugs(nn.Module):
         return self.fc_small(x)
 
 
+class _DeepMLP(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(16, 24)
+        self.fc2 = nn.Linear(24, 24)
+        self.fc3 = nn.Linear(24, 8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc3(torch.relu(self.fc2(torch.relu(self.fc1(x)))))
+
+
+class _TwoInputMLP(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return self.fc(x + y)
+
+
+class _Conv1dModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv1d(3, 4, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class _Conv3dModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv3d(3, 4, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class _ViewModelD(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.view(x.size(0), 8, -1)
+
+
+class _GuardModelC(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc_big = nn.Linear(24, 5)
+        self.fc_small = nn.Linear(12, 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] > 12:
+            return self.fc_big(x)
+        return self.fc_small(x)
+
+
+class _GuardModelD(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc_big = nn.Linear(12, 3)
+        self.fc_small = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] > 8 and x.ndim == 2:
+            return self.fc_big(x)
+        return self.fc_small(x)
+
+
+class _TwoConvBugs(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(4, 4, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(5, 4, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv2(self.conv1(x))
+
+
+class _ThreeConvBugs(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(4, 4, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(5, 4, kernel_size=3, padding=1)
+        self.conv3 = nn.Conv2d(5, 4, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv3(self.conv2(self.conv1(x)))
+
+
+class _TwoViewBugs(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = x.view(x.size(0), 16)
+        return y.view(y.size(0), 64)
+
+
 @dataclass(frozen=True)
 class BenchmarkCase:
     name: str
@@ -338,6 +435,84 @@ def build_cases() -> list[BenchmarkCase]:
                 ShapeTest(((2, 4),), (2, 6), name="small"),
             ),
         ),
+        BenchmarkCase(
+            name="linear_deep",
+            kind=BugKind.WRONG_IN_FEATURES,
+            factory=_DeepMLP,
+            tests=(ShapeTest(((2, 16),), (2, 8), name="target"),),
+        ),
+        BenchmarkCase(
+            name="linear_two_input",
+            kind=BugKind.WRONG_IN_FEATURES,
+            factory=_TwoInputMLP,
+            tests=(ShapeTest(((2, 8), (2, 8)), (2, 4), name="target"),),
+        ),
+        BenchmarkCase(
+            name="conv1d_a",
+            kind=BugKind.WRONG_CHANNELS,
+            factory=_Conv1dModel,
+            tests=(ShapeTest(((2, 3, 8),), (2, 4, 8), name="target"),),
+        ),
+        BenchmarkCase(
+            name="conv3d_a",
+            kind=BugKind.WRONG_CHANNELS,
+            factory=_Conv3dModel,
+            tests=(ShapeTest(((2, 3, 4, 4, 4),), (2, 4, 4, 4, 4), name="target"),),
+        ),
+        BenchmarkCase(
+            name="view_c",
+            kind=BugKind.WRONG_RESHAPE,
+            factory=_ViewModelA,
+            tests=(
+                ShapeTest(((2, 4, 8, 8),), (2, 256), name="target"),
+                ShapeTest(((2, 1, 1, 1),), (2, 1), name="passing"),
+            ),
+        ),
+        BenchmarkCase(
+            name="view_d",
+            kind=BugKind.WRONG_RESHAPE,
+            factory=_ViewModelD,
+            tests=(
+                ShapeTest(((2, 8, 7),), (2, 8, 7), name="target"),
+                ShapeTest(((2, 2, 4),), (2, 8, 1), name="passing"),
+            ),
+        ),
+        BenchmarkCase(
+            name="transpose_arg1_wide",
+            kind=BugKind.DROP_TRANSPOSE,
+            factory=_TransposeModelA,
+            tests=(
+                ShapeTest(((2, 6, 8),), (2, 6, 6), name="target"),
+                ShapeTest(((2, 8, 8),), (2, 8, 8), name="passing"),
+            ),
+        ),
+        BenchmarkCase(
+            name="transpose_arg0_wide",
+            kind=BugKind.DROP_TRANSPOSE,
+            factory=_TransposeModelB,
+            tests=(
+                ShapeTest(((2, 4, 8),), (2, 8, 8), name="target"),
+                ShapeTest(((2, 8, 8),), (2, 8, 8), name="passing"),
+            ),
+        ),
+        BenchmarkCase(
+            name="guard_c",
+            kind=BugKind.WRONG_GUARD,
+            factory=_GuardModelC,
+            tests=(
+                ShapeTest(((2, 24),), (2, 5), name="big"),
+                ShapeTest(((2, 12),), (2, 2), name="small"),
+            ),
+        ),
+        BenchmarkCase(
+            name="guard_d",
+            kind=BugKind.WRONG_GUARD,
+            factory=_GuardModelD,
+            tests=(
+                ShapeTest(((2, 12),), (2, 3), name="big"),
+                ShapeTest(((2, 8),), (2, 4), name="small"),
+            ),
+        ),
     ]
 
 
@@ -402,6 +577,27 @@ def build_challenge_cases() -> list[ChallengeCase]:
             ),
             expected_statuses=("repaired",),
             description="两个分支各有一个 Linear 维度错误，需要 2 个编辑",
+        ),
+        ChallengeCase(
+            name="two_conv_bugs",
+            factory=_TwoConvBugs,
+            tests=(ShapeTest(((2, 3, 8, 8),), (2, 4, 8, 8), name="target"),),
+            expected_statuses=("repaired",),
+            description="两个 Conv2d 的 in_channels 同时错误，需要 2 个编辑",
+        ),
+        ChallengeCase(
+            name="three_conv_bugs",
+            factory=_ThreeConvBugs,
+            tests=(ShapeTest(((2, 3, 8, 8),), (2, 4, 8, 8), name="target"),),
+            expected_statuses=("not_found",),
+            description="三个 Conv2d 同时错误，超出默认 max_edits=2",
+        ),
+        ChallengeCase(
+            name="two_view_bugs",
+            factory=_TwoViewBugs,
+            tests=(ShapeTest(((2, 4, 8),), (2, 32), name="target"),),
+            expected_statuses=("repaired",),
+            description="两个 view 目标同时错误，需要 2 个编辑",
         ),
     ]
 

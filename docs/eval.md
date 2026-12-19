@@ -45,20 +45,30 @@ shapefix eval --top-k 3
 | `transpose_arg0` | `drop_transpose` | `(2,8,4)->(2,4,4)` + 通过测试 |
 | `guard_a` | `wrong_guard` | `(2,16)->(2,2)` + `(2,8)->(2,4)` |
 | `guard_b` | `wrong_guard` | `(2,12)->(2,3)` + `(2,4)->(2,6)` |
+| `linear_deep` | `wrong_in_features` | `(2,16)->(2,8)` |
+| `linear_two_input` | `wrong_in_features` | `(2,8);(2,8)->(2,4)` |
+| `conv1d_a` | `wrong_channels` | `(2,3,8)->(2,4,8)` |
+| `conv3d_a` | `wrong_channels` | `(2,3,4,4,4)->(2,4,4,4,4)` |
+| `view_c` | `wrong_reshape` | `(2,4,8,8)->(2,256)` + 通过测试 |
+| `view_d` | `wrong_reshape` | `(2,8,7)->(2,8,7)` + 通过测试 |
+| `transpose_arg1_wide` | `drop_transpose` | `(2,6,8)->(2,6,6)` + 通过测试 |
+| `transpose_arg0_wide` | `drop_transpose` | `(2,4,8)->(2,8,8)` + 通过测试 |
+| `guard_c` | `wrong_guard` | `(2,24)->(2,5)` + `(2,12)->(2,2)` |
+| `guard_d` | `wrong_guard` | `(2,12)->(2,3)` + `(2,8)->(2,4)` |
 
 ## 主 benchmark 当前结果
 
 运行 `shapefix eval` 得到的首批结果为：
 
 ```
-cases: 10
-correct models pass: 10/10
-injected failures: 10/10
-buggy detection TPR: 10/10
-correct-model false positives FPR: 0/10
-shape-level repaired: 10/10
-eager top-1: 10/10
-eager top-3: 10/10
+cases: 20
+correct models pass: 20/20
+injected failures: 20/20
+buggy detection TPR: 20/20
+correct-model false positives FPR: 0/20
+shape-level repaired: 20/20
+eager top-1: 20/20
+eager top-3: 20/20
 mean repair time: 约 0.02s
 ```
 
@@ -80,15 +90,18 @@ mean repair time: 约 0.02s
 | `two_linear_bugs` | `repaired` | 两个 Linear 的 `in_features` 同时错误，需要 2 个编辑 |
 | `three_linear_bugs` | `not_found` | 三个 Linear 同时错误，超出默认 `max_edits=2` |
 | `two_branch_bugs` | `repaired` | 两个分支各有一个 Linear 错误，需要 2 个编辑 |
+| `two_conv_bugs` | `repaired` | 两个 Conv2d 的 `in_channels` 同时错误，需要 2 个编辑 |
+| `three_conv_bugs` | `not_found` | 三个 Conv2d 同时错误，超出默认 `max_edits=2` |
+| `two_view_bugs` | `repaired` | 两个 view 目标同时错误，需要 2 个编辑 |
 
 当前结果：
 
 ```
-challenge cases: 3
-repaired: 2
-top1: 2
-top3: 2
-statuses: {'repaired': 2, 'not_found': 1}
+challenge cases: 6
+repaired: 4
+top1: 4
+top3: 4
+statuses: {'repaired': 4, 'not_found': 2}
 ```
 
 这组结果与主 benchmark 的 10/10 对照，展示了单 bug 基线与多编辑挑战之间的差距。
