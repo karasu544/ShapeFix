@@ -7,6 +7,7 @@ import copy
 from dataclasses import dataclass
 from typing import Any
 
+import torch
 from torch import nn
 
 # ---------------------------------------------------------------------------
@@ -58,7 +59,43 @@ class ViewEdit:
         return f"{where} {self.kind}"
 
 
-Edit = ModuleEdit | ViewEdit
+@dataclass(frozen=True)
+class GuardEdit:
+    """修改 ``if`` 条件（当前只支持取反，即谓词翻转）。"""
+
+    lineno: int
+    col_offset: int
+    kind: str = "negate"
+    risk: int = 5
+
+    def describe(self) -> str:
+        return (
+            f"forward:{self.lineno} if condition -> not (...)"
+            if self.kind == "negate"
+            else f"forward:{self.lineno} if condition"
+        )
+
+
+@dataclass(frozen=True)
+class AdapterEdit:
+    """在模块调用前插入一个新的 Linear adapter，保留原模块权重。"""
+
+    lineno: int
+    col_offset: int
+    module_path: str
+    adapter_name: str
+    in_features: int
+    out_features: int
+    risk: int = 3
+
+    def describe(self) -> str:
+        return (
+            f"insert Linear({self.in_features}, {self.out_features}) adapter "
+            f"before {self.module_path}"
+        )
+
+
+Edit = ModuleEdit | ViewEdit | GuardEdit | AdapterEdit
 # 兼容旧名称
 Transform = Edit
 
@@ -77,6 +114,66 @@ def find_call(fdef: ast.FunctionDef, lineno: int, col_offset: int) -> ast.Call |
         ):
             return node
     return None
+
+
+def find_if(fdef: ast.FunctionDef, lineno: int, col_offset: int) -> ast.If | None:
+    for node in ast.walk(fdef):
+        if (
+            isinstance(node, ast.If)
+            and getattr(node, "lineno", None) == lineno
+            and getattr(node, "col_offset", None) == col_offset
+        ):
+            return node
+    return None
+
+
+def apply_guard_edits(fdef: ast.FunctionDef, edits: list[GuardEdit]) -> ast.FunctionDef:
+    new_fdef = copy.deepcopy(fdef)
+    seen: set[tuple[int, int]] = set()
+    for edit in edits:
+        site = (edit.lineno, edit.col_offset)
+        if site in seen:
+            continue
+        seen.add(site)
+        node = find_if(new_fdef, edit.lineno, edit.col_offset)
+        if node is None:
+            raise ValueError(f"找不到 forward:{edit.lineno}:{edit.col_offset} 的 if")
+        if edit.kind != "negate":
+            raise ValueError(f"未知的 GuardEdit kind: {edit.kind}")
+        node.test = ast.UnaryOp(op=ast.Not(), operand=node.test)
+    ast.fix_missing_locations(new_fdef)
+    return new_fdef
+
+
+def apply_adapter_edits(fdef: ast.FunctionDef, edits: list[AdapterEdit]) -> ast.FunctionDef:
+    new_fdef = copy.deepcopy(fdef)
+    if not new_fdef.args.args:
+        raise ValueError("forward 没有 self 参数")
+    self_name = new_fdef.args.args[0].arg
+    seen: set[tuple[int, int]] = set()
+    for edit in edits:
+        site = (edit.lineno, edit.col_offset)
+        if site in seen:
+            continue
+        seen.add(site)
+        call = find_call(new_fdef, edit.lineno, edit.col_offset)
+        if call is None:
+            raise ValueError(f"找不到 forward:{edit.lineno}:{edit.col_offset} 的调用")
+        if not call.args:
+            raise ValueError("adapter 只支持带位置参数的模块调用")
+        original = call.args[0]
+        adapter_call = ast.Call(
+            func=ast.Attribute(
+                value=ast.Name(id=self_name, ctx=ast.Load()),
+                attr=edit.adapter_name,
+                ctx=ast.Load(),
+            ),
+            args=[original],
+            keywords=[],
+        )
+        call.args[0] = adapter_call
+    ast.fix_missing_locations(new_fdef)
+    return new_fdef
 
 
 def _target_dim_nodes(call: ast.Call) -> list[tuple[ast.expr, tuple[int, ...]]]:
@@ -130,6 +227,12 @@ def _conflict(a: Edit, b: Edit) -> bool:
             "constant_value",
         ):
             return a.arg_path == b.arg_path and a.new_value != b.new_value
+    if isinstance(a, GuardEdit) and isinstance(b, GuardEdit):
+        return (a.lineno, a.col_offset) == (b.lineno, b.col_offset) and a.kind != b.kind
+    if isinstance(a, AdapterEdit) and isinstance(b, AdapterEdit):
+        if (a.lineno, a.col_offset) != (b.lineno, b.col_offset):
+            return False
+        return a != b
     return False
 
 
@@ -220,6 +323,11 @@ def _replace_submodule(root: nn.Module, path: str, new: nn.Module) -> None:
 def apply_module_edits(model: nn.Module, edits: list[ModuleEdit]) -> nn.Module:
     """在模型副本上应用模块维度修改。"""
     new_model = copy.deepcopy(model)
+    _apply_module_edits_inplace(new_model, edits)
+    return new_model
+
+
+def _apply_module_edits_inplace(new_model: nn.Module, edits: list[ModuleEdit]) -> None:
     grouped: dict[str, dict[str, int]] = {}
     for edit in edits:
         grouped.setdefault(edit.module_path, {})[edit.kind] = edit.new_value
@@ -229,7 +337,19 @@ def apply_module_edits(model: nn.Module, edits: list[ModuleEdit]) -> nn.Module:
         out_value = values.get("linear_out", values.get("conv_out"))
         new_module = _new_module(module, in_value, out_value)
         _replace_submodule(new_model, path, new_module)
-    return new_model
+
+
+def _apply_adapter_modules_inplace(new_model: nn.Module, edits: list[AdapterEdit]) -> None:
+    for edit in edits:
+        adapter = nn.Linear(edit.in_features, edit.out_features, bias=False)
+        try:
+            target = new_model.get_submodule(edit.module_path)
+            weight = getattr(target, "weight", None)
+            if isinstance(weight, torch.Tensor):
+                adapter = adapter.to(device=weight.device, dtype=weight.dtype)
+        except (AttributeError, RuntimeError):
+            pass
+        new_model.add_module(edit.adapter_name, adapter)
 
 
 def apply_edits(
@@ -237,6 +357,23 @@ def apply_edits(
 ) -> tuple[nn.Module, ast.FunctionDef]:
     module_edits = [e for e in edits if isinstance(e, ModuleEdit)]
     view_edits = [e for e in edits if isinstance(e, ViewEdit)]
-    new_model = apply_module_edits(model, module_edits) if module_edits else model
-    new_fdef = apply_view_edits(fdef, view_edits) if view_edits else fdef
+    guard_edits = [e for e in edits if isinstance(e, GuardEdit)]
+    adapter_edits = [e for e in edits if isinstance(e, AdapterEdit)]
+
+    if module_edits or adapter_edits:
+        new_model = copy.deepcopy(model)
+        if module_edits:
+            _apply_module_edits_inplace(new_model, module_edits)
+        if adapter_edits:
+            _apply_adapter_modules_inplace(new_model, adapter_edits)
+    else:
+        new_model = model
+
+    new_fdef = fdef
+    if view_edits:
+        new_fdef = apply_view_edits(new_fdef, view_edits)
+    if guard_edits:
+        new_fdef = apply_guard_edits(new_fdef, guard_edits)
+    if adapter_edits:
+        new_fdef = apply_adapter_edits(new_fdef, adapter_edits)
     return new_model, new_fdef

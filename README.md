@@ -102,9 +102,13 @@ contract clauses:
 
 ## 修复合成
 
-`shapefix repair` 以一组**形状测试**为目标：每个测试给出具体输入形状和可选的期望输出。
-修复引擎从失败测试中提取调用轨迹，生成候选修改，应用后重新分析全部测试（包括原本通过的测试）
-验证候选是否成立。
+`shapefix repair` 支持两类目标：
+
+- **具体形状测试**：输入形状 + 可选期望输出，可给多个，包括原本通过的测试；
+- **符号目标**：形如 `(B,D)` 的符号输入、目标条件（如 `D == 16`）、符号期望输出。
+
+修复引擎记录调用轨迹和数据/控制依赖，做动态反向切片，生成候选修改，应用后重新分析全部目标路径；
+符号目标用 Z3 检查 `T ∧ pc => pre` 和输出蕴含。
 
 ```powershell
 shapefix repair examples/mlp.py:MLP --target-shape 2,16 --expected-output 2,4
@@ -115,10 +119,18 @@ target tests:
   test1: (2, 16) -> (2, 4)  [FAIL]
 status: repaired
 candidates:
-  1. fc1.in_features -> 16  (cost=1, risk=4)
+  1. insert Linear(16, 8) adapter before fc1  (cost=1, risk=3)
+  2. fc1.in_features -> 16  (cost=1, risk=4)
 ```
 
-多测试和分支：
+符号目标：
+
+```powershell
+shapefix repair examples/mlp.py:MLP `
+  --target-shape B,D --target-condition "D == 16" --expected-output B,4
+```
+
+分支、多测试、动态切片和 guard 候选：
 
 ```powershell
 shapefix repair examples/repair.py:TwoBranchView `
@@ -126,25 +138,20 @@ shapefix repair examples/repair.py:TwoBranchView `
   --target-shape 2,4,8 --expected-output 2,32
 ```
 
-```
-status: repaired
-candidates:
-  1. forward:3 view/reshape target constant -> -1;
-     forward:4 view/reshape target constant -> -1  (cost=2, risk=4)
-```
-
 当前候选类型：
 
 - `Linear` 的 `in_features/out_features`、`ConvNd` 的 `in_channels/out_channels`；
+- `Linear` adapter 插入（保留原模块权重，新增参数）；
 - `view/reshape` 的目标常量替换为 `-1`、替换为期望输出维度、或改成 `(size(0), -1)`；
+- `if` 条件取反（谓词翻转，风险较高）；
 - 组合编辑（默认最多 2 个编辑，迭代加深搜索）。
 
-验证方式：对每个候选重新走 AST 分析，展开分支和静态循环，检查所有目标测试；任何原本通过的
-测试被破坏、出现新错误或输出不符合期望，候选都会被拒绝。候选按编辑数和语义风险排序。
-支持 `--json`、`--max-edits`。
+验证方式：对每个候选重新走 AST 分析，展开分支和静态循环，检查所有目标测试；符号目标用 Z3
+验证所有目标可达路径。任何原本通过的测试被破坏、出现新错误或输出不符合期望，候选都会被拒绝。
+候选按编辑数和语义风险排序。支持 `--json`、`--max-edits`、`--target-condition`。
 
-详细介绍和限制见 [docs/repair.md](docs/repair.md)。当前只支持具体形状测试、`Linear/ConvNd`
-维度修改和 `view/reshape` 修改；符号目标、adapter 插入、改 `if` 条件、动态循环等尚未实现。
+详细介绍和限制见 [docs/repair.md](docs/repair.md)。当前没有实现的包括动态循环/循环边界修改、
+`Conv` adapter、`transpose/permute/flatten` 插入、频谱排序、Delta Debugging 最小化等。
 
 ## 里程碑
 
@@ -162,7 +169,8 @@ candidates:
 1. **维度用多项式规范形表示**，结构相等即多项式相等，等式判断不依赖 Z3。
 2. **所有张量共享同一组形状变量**，保留跨张量的维度相关性。
 3. **Z3 只做兜底**：多项式相等先比规范形，冲突时才编码求解，并设超时。
-4. **修复验证采用重新分析**：候选修改应用后重新推断契约；所有目标测试（包括原本通过的测试）
-   都必须通过，才会被认为是已验证候选。
+4. **修复验证采用重新分析**：候选修改应用后重新推断契约；具体目标检查所有形状测试，
+   符号目标用 Z3 检查目标可达路径；才会被认为是已验证候选。
 5. 修复输出是**候选**而非答案，按语义风险排序，评测用 top-k 命中率。
 6. **契约推断采用 assume 模式**：不报错，而是把每个前置条件记入约束存储，最后用 Z3 化简。
+7. **修复用动态轨迹定位**：调用记录带数据依赖和 `if` 控制来源，支持反向切片和 guard 候选。

@@ -23,15 +23,24 @@ from shapefix.frontend.ast_frontend import (
 from shapefix.frontend.lift import SymbolicSpec, build_spec
 from shapefix.frontend.loader import load_model, make_example_inputs
 from shapefix.repair.edits import (
+    AdapterEdit,
     Edit,
+    GuardEdit,
     ModuleEdit,
     ViewEdit,
     apply_edits,
     edits_conflict,
     find_call,
 )
+from shapefix.repair.provenance import dynamic_backward_slice
 from shapefix.repair.rank import Candidate, rank_candidates
-from shapefix.repair.target import RepairSpec, ShapeTest, parse_shape
+from shapefix.repair.target import (
+    RepairSpec,
+    ShapeTest,
+    SymbolicTarget,
+    parse_shape,
+    parse_tokens,
+)
 
 
 @dataclass
@@ -44,12 +53,22 @@ class TestDiagnosis:
 
 
 @dataclass
+class SymbolicDiagnosis:
+    target: SymbolicTarget
+    passed: bool
+    reasons: list[str] = field(default_factory=list)
+    feasible_paths: int = 0
+    failing_paths: int = 0
+
+
+@dataclass
 class RepairResult:
     status: str
     tests: list[TestDiagnosis]
     candidates: list[Candidate] = field(default_factory=list)
     message: str = ""
     searches: int = 0
+    symbolic: SymbolicDiagnosis | None = None
 
 
 def _shape_tuple(shape: tuple[Any, ...] | None) -> tuple[int, ...] | None:
@@ -260,9 +279,23 @@ def _generate_edits(
     for test, diag in zip(tests, diagnoses, strict=True):
         if diag.passed:
             continue
-        has_pre_failure = any(r.errors or r.hard_errors for r in diag.records)
+        bad_ids = {r.record_id for r in diag.records if r.errors or r.hard_errors}
+        has_pre_failure = bool(bad_ids)
+        if has_pre_failure:
+            slice_ = dynamic_backward_slice(diag.records, bad_ids)
+            allowed_ids = {r.record_id for r in slice_.records}
+            control_origins = slice_.control_origins
+        else:
+            allowed_ids = {r.record_id for r in diag.records}
+            control_origins = [
+                origin for record in diag.records for origin in record.control_origins
+            ]
+        for origin in control_origins:
+            if origin.kind == "if":
+                edits.add(GuardEdit(origin.lineno, origin.col_offset))
+
         for index, record in enumerate(diag.records):
-            if record.unknown:
+            if record.record_id not in allowed_ids or record.unknown:
                 continue
             if record.op in ("view", "reshape"):
                 edits.update(_view_candidates(record, fdef, test.expected_output))
@@ -280,8 +313,28 @@ def _generate_edits(
                         actual = _const_dim(input_shape[-1])
                         if actual is not None and actual != module.in_features:
                             edits.add(ModuleEdit("linear_in", record.module_path, actual))
+                            if record.lineno is not None and record.col_offset is not None:
+                                call = find_call(fdef, record.lineno, record.col_offset)
+                                if call is not None and call.args:
+                                    edits.add(
+                                        AdapterEdit(
+                                            lineno=record.lineno,
+                                            col_offset=record.col_offset,
+                                            module_path=record.module_path,
+                                            adapter_name=(
+                                                f"_shapefix_adapter_{record.lineno}_"
+                                                f"{record.col_offset}"
+                                            ),
+                                            in_features=actual,
+                                            out_features=module.in_features,
+                                        )
+                                    )
                     producer = _producer(diag.records, index, input_shape)
-                    if producer is not None and producer.module_path is not None:
+                    if (
+                        producer is not None
+                        and producer.module_path is not None
+                        and producer.record_id in allowed_ids
+                    ):
                         edits.add(
                             ModuleEdit(
                                 "linear_out",
@@ -306,7 +359,11 @@ def _generate_edits(
                         if actual is not None and actual != module.in_channels:
                             edits.add(ModuleEdit("conv_in", record.module_path, actual))
                     producer = _producer(diag.records, index, input_shape)
-                    if producer is not None and producer.module_path is not None:
+                    if (
+                        producer is not None
+                        and producer.module_path is not None
+                        and producer.record_id in allowed_ids
+                    ):
                         edits.add(
                             ModuleEdit(
                                 "conv_out",
@@ -336,12 +393,18 @@ def _generate_edits(
 
 
 def repair_model(model: nn.Module, spec: RepairSpec) -> RepairResult:
-    if not spec.tests:
+    if spec.symbolic is not None and spec.tests:
+        raise ValueError("不能同时指定具体形状测试和符号目标")
+    if spec.symbolic is None and not spec.tests:
         raise ValueError("至少需要一个形状测试")
     try:
         base_fdef, _ = get_forward_ast(model)
     except UnsupportedError as exc:
         return RepairResult(status="unsupported", tests=[], message=str(exc))
+    if spec.symbolic is not None:
+        from shapefix.repair.symbolic import repair_symbolic
+
+        return repair_symbolic(model, spec, base_fdef)
     specs = _build_specs(spec.tests)
     base = _diagnose(model, spec.tests, specs)
     if all(d.passed for d in base):
@@ -435,7 +498,26 @@ def _result_to_json(result: RepairResult) -> dict[str, Any]:
             }
             for c in result.candidates
         ],
+        "symbolic": (
+            None
+            if result.symbolic is None
+            else {
+                "target": result.symbolic.target.label(),
+                "passed": result.symbolic.passed,
+                "reasons": result.symbolic.reasons,
+                "feasible_paths": result.symbolic.feasible_paths,
+                "failing_paths": result.symbolic.failing_paths,
+            }
+        ),
     }
+
+
+def _is_concrete_shape(raw: str) -> bool:
+    try:
+        parse_shape(raw)
+        return True
+    except ValueError:
+        return False
 
 
 def run_repair(
@@ -444,6 +526,7 @@ def run_repair(
     expected_outputs: list[str],
     as_json: bool,
     max_edits: int = 2,
+    target_condition: str = "",
 ) -> int:
     console = Console()
     if not target_shapes:
@@ -452,21 +535,48 @@ def run_repair(
     if expected_outputs and len(expected_outputs) != len(target_shapes):
         console.print("[red]--expected-output 的数量必须与 --target-shape 一致[/red]")
         return 2
-    try:
-        tests = [
-            ShapeTest(
-                input_shape=parse_shape(raw),
-                expected_output=parse_shape(expected) if expected else None,
-                name=f"test{i}",
+    concrete = [_is_concrete_shape(raw) for raw in target_shapes]
+    if any(not flag for flag in concrete):
+        if len(target_shapes) != 1:
+            console.print("[red]符号目标一次只支持一个 --target-shape[/red]")
+            return 2
+        if len(expected_outputs) > 1:
+            console.print("[red]符号目标最多一个 --expected-output[/red]")
+            return 2
+        try:
+            symbolic = SymbolicTarget(
+                input_tokens=parse_tokens(target_shapes[0]),
+                condition=target_condition or None,
+                expected_tokens=(parse_tokens(expected_outputs[0]) if expected_outputs else None),
             )
-            for i, (raw, expected) in enumerate(
-                zip(target_shapes, expected_outputs or [""] * len(target_shapes), strict=True),
-                1,
-            )
-        ]
-    except ValueError as exc:
-        console.print(f"[red]{exc}[/red]")
-        return 2
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            return 2
+        spec = RepairSpec(tests=[], symbolic=symbolic, max_edits=max_edits)
+    else:
+        if target_condition:
+            console.print("[red]--target-condition 只用于符号目标[/red]")
+            return 2
+        try:
+            tests = [
+                ShapeTest(
+                    input_shape=parse_shape(raw),
+                    expected_output=parse_shape(expected) if expected else None,
+                    name=f"test{i}",
+                )
+                for i, (raw, expected) in enumerate(
+                    zip(
+                        target_shapes,
+                        expected_outputs or [""] * len(target_shapes),
+                        strict=True,
+                    ),
+                    1,
+                )
+            ]
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            return 2
+        spec = RepairSpec(tests=tests, max_edits=max_edits)
     try:
         model = load_model(target)
     except Exception as exc:
@@ -474,7 +584,7 @@ def run_repair(
         return 2
 
     try:
-        result = repair_model(model, RepairSpec(tests=tests, max_edits=max_edits))
+        result = repair_model(model, spec)
     except Exception as exc:
         console.print(f"[red]修复失败: {exc}[/red]")
         return 2
@@ -482,13 +592,22 @@ def run_repair(
     if as_json:
         console.print_json(json.dumps(_result_to_json(result), ensure_ascii=False))
     else:
-        console.print("target tests:")
-        for diagnosis in result.tests:
-            status = "PASS" if diagnosis.passed else "FAIL"
-            line = f"  {diagnosis.test.label()}  [{status}]"
-            if diagnosis.reasons:
-                line += "  " + "; ".join(diagnosis.reasons)
-            console.print(line)
+        if result.symbolic is not None:
+            console.print(f"target: {result.symbolic.target.label()}")
+            if result.symbolic.reasons:
+                console.print("reasons: " + "; ".join(result.symbolic.reasons))
+            console.print(
+                f"feasible paths: {result.symbolic.feasible_paths}, "
+                f"failing paths: {result.symbolic.failing_paths}"
+            )
+        else:
+            console.print("target tests:")
+            for diagnosis in result.tests:
+                label_status = "PASS" if diagnosis.passed else "FAIL"
+                line = f"  {diagnosis.test.label()}  [{label_status}]"
+                if diagnosis.reasons:
+                    line += "  " + "; ".join(diagnosis.reasons)
+                console.print(line)
         console.print(f"status: {result.status}")
         if result.message:
             console.print(result.message)

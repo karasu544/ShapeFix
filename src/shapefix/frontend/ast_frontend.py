@@ -17,6 +17,15 @@ from shapefix.analysis.engine import collect_tensors
 from shapefix.analysis.errors import ShapeError
 from shapefix.analysis.registry import MODULE_OPS, OP_ALIASES, TRANSFER, transfer_for
 from shapefix.contracts.types import Contract, PathContract
+from shapefix.domain.constraints import (
+    and_constraints as _and_list,
+)
+from shapefix.domain.constraints import (
+    negate_constraint as _negate,
+)
+from shapefix.domain.constraints import (
+    or_constraints as _or_list,
+)
 from shapefix.domain.poly import Poly
 from shapefix.domain.value import (
     TOP,
@@ -40,47 +49,6 @@ class UnsupportedError(Exception):
 # ---------------------------------------------------------------------------
 # 约束辅助
 # ---------------------------------------------------------------------------
-
-
-def _negate(c: Any) -> Any:
-    if not isinstance(c, tuple) or not c:
-        return ("not", c)
-    kind = c[0]
-    if kind == "eq":
-        return ("ne", c[1], c[2])
-    if kind == "ne":
-        return ("eq", c[1], c[2])
-    if kind == "lt":
-        return ("ge", c[1], c[2])
-    if kind == "le":
-        return ("gt", c[1], c[2])
-    if kind == "gt":
-        return ("le", c[1], c[2])
-    if kind == "ge":
-        return ("lt", c[1], c[2])
-    if kind == "not":
-        return c[1]
-    if kind == "and":
-        return ("or", *[_negate(x) for x in c[1:]])
-    if kind == "or":
-        return ("and", *[_negate(x) for x in c[1:]])
-    return ("not", c)
-
-
-def _and_list(cs: list[Any]) -> Any | None:
-    if not cs:
-        return None
-    if len(cs) == 1:
-        return cs[0]
-    return ("and", *cs)
-
-
-def _or_list(cs: list[Any]) -> Any | None:
-    if not cs:
-        return None
-    if len(cs) == 1:
-        return cs[0]
-    return ("or", *cs)
 
 
 def _dedupe(cs: list[Any]) -> list[Any]:
@@ -107,6 +75,7 @@ class _State:
     hard: list[ShapeError] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
     records: list[CallRecord] = field(default_factory=list)
+    control_origins: list[ControlOrigin] = field(default_factory=list)
     returned: bool = False
     output: Any = None
     control: str | None = None
@@ -119,6 +88,7 @@ class _State:
             hard=list(self.hard),
             unknown=list(self.unknown),
             records=list(self.records),
+            control_origins=list(self.control_origins),
             returned=self.returned,
             output=self.output,
             control=self.control,
@@ -145,6 +115,16 @@ class _CallCtx:
         self.errors.append(error)
 
 
+@dataclass(frozen=True)
+class ControlOrigin:
+    """动态控制依赖来源：一次 if 判定。"""
+
+    kind: str
+    lineno: int
+    col_offset: int
+    branch: str | None = None
+
+
 @dataclass
 class CallRecord:
     """一次算子调用的轨迹，用于修复阶段的失败定位。"""
@@ -159,6 +139,9 @@ class CallRecord:
     unknown: bool = False
     lineno: int | None = None
     col_offset: int | None = None
+    record_id: int = 0
+    data_deps: tuple[int, ...] = ()
+    control_origins: tuple[ControlOrigin, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +196,9 @@ class _Interpreter:
         self.input_names: tuple[str, ...] = ()
         self.module_paths = {id(m): name for name, m in model.named_modules()}
         self.current_site: ast.Call | None = None
+        self._record_counter = 0
+        self.value_origins: dict[int, int] = {}
+        self._origin_keepalive: list[Any] = []
 
     # ---------- 基础 ----------
 
@@ -224,6 +210,34 @@ class _Interpreter:
                 device=str(value.device),
             )
         return value
+
+    def _collect_origins(self, value: Any) -> list[int]:
+        out: list[int] = []
+        if isinstance(value, (AbsTensor, AbsInt, AbsBool)):
+            rid = self.value_origins.get(id(value))
+            if rid is not None:
+                out.append(rid)
+        elif isinstance(value, AbsTuple):
+            for item in value.items:
+                out.extend(self._collect_origins(item))
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                out.extend(self._collect_origins(item))
+        elif isinstance(value, dict):
+            for item in value.values():
+                out.extend(self._collect_origins(item))
+        return out
+
+    def _register_origins(self, value: Any, record_id: int) -> None:
+        if isinstance(value, (AbsTensor, AbsInt, AbsBool)):
+            self.value_origins[id(value)] = record_id
+            self._origin_keepalive.append(value)
+        elif isinstance(value, AbsTuple):
+            for item in value.items:
+                self._register_origins(item, record_id)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                self._register_origins(item, record_id)
 
     def _as_dim(self, value: Any) -> Dim | None:
         if isinstance(value, AbsInt):
@@ -386,8 +400,12 @@ class _Interpreter:
                 raise UnsupportedError("未知条件")
             true_s = state.clone()
             true_s.pc.append(c)
+            true_s.control_origins.append(ControlOrigin("if", stmt.lineno, stmt.col_offset, "then"))
             false_s = state.clone()
             false_s.pc.append(_negate(c))
+            false_s.control_origins.append(
+                ControlOrigin("if", stmt.lineno, stmt.col_offset, "else")
+            )
             out: list[_State] = []
             if self._feasible(true_s.pc):
                 out.extend(self.exec_stmts(stmt.body, true_s))
@@ -396,6 +414,14 @@ class _Interpreter:
             return out
         if isinstance(test, (bool, int)):
             branch = stmt.body if bool(test) else stmt.orelse
+            state.control_origins.append(
+                ControlOrigin(
+                    "if",
+                    stmt.lineno,
+                    stmt.col_offset,
+                    "then" if bool(test) else "else",
+                )
+            )
             return self.exec_stmts(branch, state)
         raise UnsupportedError("if 条件不是形状/布尔值")
 
@@ -941,7 +967,7 @@ class _Interpreter:
         ins = collect_tensors(args)
         if name not in TRANSFER:
             state.unknown.append(op_name)
-            self._record_call(state, name, module, ins, TOP, [], [], True)
+            self._record_call(state, name, module, args, ins, TOP, [], [], True)
             return TOP
 
         node = SimpleNamespace(
@@ -955,7 +981,7 @@ class _Interpreter:
             outs = fn(ins, tuple(args), kwargs, ctx)
         except NotImplementedError:
             state.unknown.append(op_name)
-            self._record_call(state, name, module, ins, TOP, [], [], True)
+            self._record_call(state, name, module, args, ins, TOP, [], [], True)
             return TOP
 
         errors = [e.constraint for e in ctx.errors if e.constraint is not None]
@@ -969,7 +995,7 @@ class _Interpreter:
             value: Any = TOP
         else:
             value = outs[0] if len(outs) == 1 else AbsTuple(tuple(outs))
-        self._record_call(state, name, module, ins, value, errors, hard, False)
+        self._record_call(state, name, module, args, ins, value, errors, hard, False)
         return value
 
     def _record_call(
@@ -977,6 +1003,7 @@ class _Interpreter:
         state: _State,
         op: str,
         module: Any,
+        args: list[Any],
         ins: list[Any],
         value: Any,
         errors: list[Any],
@@ -985,6 +1012,9 @@ class _Interpreter:
     ) -> None:
         site = self.current_site
         module_path = self.module_paths.get(id(module)) if module is not None else None
+        deps = tuple(dict.fromkeys(self._collect_origins(args)))
+        self._record_counter += 1
+        record_id = self._record_counter
         state.records.append(
             CallRecord(
                 op=op,
@@ -997,8 +1027,12 @@ class _Interpreter:
                 unknown=unknown,
                 lineno=site.lineno if site is not None else None,
                 col_offset=site.col_offset if site is not None else None,
+                record_id=record_id,
+                data_deps=deps,
+                control_origins=tuple(state.control_origins),
             )
         )
+        self._register_origins(value, record_id)
 
     # ---------- 收尾 ----------
 
@@ -1080,6 +1114,46 @@ class _Interpreter:
 def get_forward_ast(model: nn.Module) -> tuple[ast.FunctionDef, dict[str, Any]]:
     """返回 forward 的 AST 与全局命名空间（供修复阶段做源码变换）。"""
     return _get_forward(model)
+
+
+@dataclass
+class PathTrace:
+    """一条最终路径的契约片段与执行轨迹。"""
+
+    contract: PathContract
+    records: list[CallRecord]
+
+
+def analyze_paths(
+    model: nn.Module,
+    spec: SymbolicSpec,
+    *,
+    fdef_override: ast.FunctionDef | None = None,
+) -> tuple[Contract, list[PathTrace]]:
+    """执行 AST 分析，返回契约以及每条可达路径的轨迹。"""
+    original, globals_ = _get_forward(model)
+    fdef = fdef_override if fdef_override is not None else original
+    interp = _Interpreter(model, spec, globals_)
+    initial = _State()
+    interp.bind_params(fdef, initial)
+    states = interp.exec_stmts(fdef.body, initial)
+    contract = interp.finish(states)
+    traces: list[PathTrace] = []
+    for state in states:
+        sat_pc, _ = check_constraints(state.pc, interp.nvars)
+        if sat_pc is False:
+            continue
+        traces.append(
+            PathTrace(
+                contract=PathContract(
+                    condition=list(state.pc),
+                    preconditions=list(state.pre),
+                    output=state.output if state.returned else None,
+                ),
+                records=list(state.records),
+            )
+        )
+    return contract, traces
 
 
 def analyze_ast(

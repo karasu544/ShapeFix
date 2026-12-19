@@ -6,6 +6,10 @@ from examples.control_flow import IfModel
 from examples.mlp import MLP, BadMLP
 from examples.repair import LoopView, TwoBranchView
 
+from shapefix.frontend.ast_frontend import analyze_ast
+from shapefix.frontend.lift import build_spec
+from shapefix.frontend.loader import make_example_inputs
+from shapefix.repair.provenance import dynamic_backward_slice
 from shapefix.repair.synthesis import repair_model
 from shapefix.repair.target import RepairSpec, ShapeTest
 
@@ -21,8 +25,9 @@ def _edit_texts(result):
 def test_mlp_in_features_repair() -> None:
     result = _repair(MLP(), [ShapeTest((2, 16), (2, 4))])
     assert result.status == "repaired"
-    assert result.candidates
-    assert _edit_texts(result)[0] == ["fc1.in_features -> 16"]
+    descriptions = {tuple(group) for group in _edit_texts(result)}
+    assert ("fc1.in_features -> 16",) in descriptions
+    assert ("insert Linear(16, 8) adapter before fc1",) in descriptions
 
 
 def test_mlp_out_features_repair() -> None:
@@ -90,3 +95,20 @@ def test_already_satisfied() -> None:
 def test_not_found_when_output_is_impossible() -> None:
     result = _repair(IfModel(), [ShapeTest((2, 4, 8), (2, 64))])
     assert result.status == "not_found"
+
+
+def test_guard_candidate_from_control_origin() -> None:
+    result = _repair(IfModel(), [ShapeTest((2, 128, 8), (2, 1024))])
+    assert result.status == "repaired"
+    texts = [text for edits in _edit_texts(result) for text in edits]
+    assert any("if condition -> not" in text for text in texts)
+
+
+def test_dynamic_backward_slice_follows_data_dependencies() -> None:
+    example = make_example_inputs(["2,8"])
+    spec = build_spec(["2,8"], example)
+    _, records = analyze_ast(BadMLP(), spec)
+    failed = {record.record_id for record in records if record.errors or record.hard_errors}
+    slice_ = dynamic_backward_slice(records, failed)
+    paths = {record.module_path for record in slice_.records}
+    assert {"fc1", "fc2"} <= paths

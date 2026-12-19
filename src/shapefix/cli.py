@@ -45,13 +45,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-shape",
         action="append",
         default=[],
-        help="目标输入的具体形状，可重复，例如 2,128,8",
+        help="目标输入形状：具体如 2,128,8，或符号如 B,S,H（符号目标一次一个）",
     )
     repair.add_argument(
         "--expected-output",
         action="append",
         default=[],
-        help="期望输出形状，与 --target-shape 按顺序对应（可省略）",
+        help="期望输出形状，与 --target-shape 按顺序对应（可省略；符号表达式如 B,S*H）",
+    )
+    repair.add_argument(
+        "--target-condition",
+        default="",
+        help='符号目标条件，例如 "S > 64" 或 "D == 16"（仅用于符号目标）',
     )
     repair.add_argument("--max-edits", type=int, default=2, help="最多组合多少个编辑")
     repair.add_argument("--json", action="store_true", help="以 JSON 输出")
@@ -83,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
             args.expected_output,
             args.json,
             max_edits=args.max_edits,
+            target_condition=args.target_condition,
         )
     parser.error(f"unknown command: {args.command}")
     return 2
