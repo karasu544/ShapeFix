@@ -62,7 +62,6 @@ shapefix/
 │   └── cli.py
 ├── tests/             # 单元测试与修复评测测试
 ├── examples/          # 可运行的示例模型
-├── benchmarks/        # 评测说明
 ├── scripts/           # 环境自检、批处理脚本
 └── docs/              # 设计文档
 ```

@@ -104,7 +104,7 @@ top3: 4
 statuses: {'repaired': 4, 'not_found': 2}
 ```
 
-这组结果与主 benchmark 的 10/10 对照，展示了单 bug 基线与多编辑挑战之间的差距。
+这组结果与主 benchmark 的 20/20 对照，展示了单 bug 基线与多编辑挑战之间的差距。
 
 ## 边界用例
 
