@@ -1,0 +1,360 @@
+"""内置修复评测：注入已知形状错误，运行修复，并用真实 PyTorch 验证候选。
+
+本批评测覆盖当前已经支持的五类 bug：
+- Linear.in_features；
+- Conv.in_channels；
+- view/reshape 目标；
+- 显式 matmul 参数上的 transpose；
+- if guard 反转。
+
+每条候选 edit 都会真正应用到一个模型副本，再按测试形状执行 PyTorch；
+这样评测不依赖修复器自身的形状分析结论。
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import time
+import types
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+
+import torch
+from rich.console import Console
+from rich.table import Table
+from torch import nn
+
+from shapefix.eval.inject import BugKind, inject
+from shapefix.eval.validate import run_shape_test
+from shapefix.frontend.ast_frontend import get_forward_ast
+from shapefix.repair.edits import apply_edits
+from shapefix.repair.rank import Candidate
+from shapefix.repair.synthesis import repair_model
+from shapefix.repair.target import RepairSpec, ShapeTest
+
+
+class _MLP(nn.Module):
+    def __init__(self, in_features: int, hidden: int, out_features: int) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(in_features, hidden)
+        self.fc2 = nn.Linear(hidden, out_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(torch.relu(self.fc1(x)))
+
+
+class _Conv(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class _ViewModelA(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.view(x.size(0), -1)
+
+
+class _ViewModelB(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(x.size(0), -1)
+
+
+class _TransposeModelA(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x, x.transpose(-1, -2))
+
+
+class _TransposeModelB(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(x.transpose(-1, -2), x)
+
+
+class _GuardModelA(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc_big = nn.Linear(16, 2)
+        self.fc_small = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] > 8:
+            return self.fc_big(x)
+        return self.fc_small(x)
+
+
+class _GuardModelB(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc_big = nn.Linear(12, 3)
+        self.fc_small = nn.Linear(4, 6)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] > 4:
+            return self.fc_big(x)
+        return self.fc_small(x)
+
+
+@dataclass(frozen=True)
+class BenchmarkCase:
+    name: str
+    kind: BugKind
+    factory: Callable[[], nn.Module]
+    tests: tuple[ShapeTest, ...]
+
+
+@dataclass
+class CaseResult:
+    name: str
+    kind: str
+    correct_ok: bool
+    buggy_fails: bool
+    repair_status: str
+    candidate_count: int
+    top1_eager: bool
+    topk_eager: bool
+    eager_verified: int
+    searched: int
+    top1_edit: str = ""
+    buggy_failures: list[str] = field(default_factory=list)
+    error: str | None = None
+    repair_seconds: float = 0.0
+    total_seconds: float = 0.0
+
+
+def build_cases() -> list[BenchmarkCase]:
+    """返回当前评测阶段的内置 bug 注入 case。"""
+    return [
+        BenchmarkCase(
+            name="linear_mlp_a",
+            kind=BugKind.WRONG_IN_FEATURES,
+            factory=lambda: _MLP(8, 16, 4),
+            tests=(ShapeTest(((2, 8),), (2, 4), name="target"),),
+        ),
+        BenchmarkCase(
+            name="linear_mlp_b",
+            kind=BugKind.WRONG_IN_FEATURES,
+            factory=lambda: _MLP(12, 20, 5),
+            tests=(ShapeTest(((3, 12),), (3, 5), name="target"),),
+        ),
+        BenchmarkCase(
+            name="conv_a",
+            kind=BugKind.WRONG_CHANNELS,
+            factory=lambda: _Conv(3, 8),
+            tests=(ShapeTest(((2, 3, 8, 8),), (2, 8, 8, 8), name="target"),),
+        ),
+        BenchmarkCase(
+            name="conv_b",
+            kind=BugKind.WRONG_CHANNELS,
+            factory=lambda: _Conv(6, 4),
+            tests=(ShapeTest(((2, 6, 6, 6),), (2, 4, 6, 6), name="target"),),
+        ),
+        BenchmarkCase(
+            name="view_a",
+            kind=BugKind.WRONG_RESHAPE,
+            factory=_ViewModelA,
+            tests=(
+                ShapeTest(((2, 8, 7),), (2, 56), name="target"),
+                ShapeTest(((2, 1, 1),), (2, 1), name="passing"),
+            ),
+        ),
+        BenchmarkCase(
+            name="view_b",
+            kind=BugKind.WRONG_RESHAPE,
+            factory=_ViewModelB,
+            tests=(
+                ShapeTest(((2, 4, 7),), (2, 28), name="target"),
+                ShapeTest(((2, 1, 1),), (2, 1), name="passing"),
+            ),
+        ),
+        BenchmarkCase(
+            name="transpose_arg1",
+            kind=BugKind.DROP_TRANSPOSE,
+            factory=_TransposeModelA,
+            tests=(
+                ShapeTest(((2, 8, 4),), (2, 8, 8), name="target"),
+                ShapeTest(((2, 8, 8),), (2, 8, 8), name="passing"),
+            ),
+        ),
+        BenchmarkCase(
+            name="transpose_arg0",
+            kind=BugKind.DROP_TRANSPOSE,
+            factory=_TransposeModelB,
+            tests=(
+                ShapeTest(((2, 8, 4),), (2, 4, 4), name="target"),
+                ShapeTest(((2, 8, 8),), (2, 8, 8), name="passing"),
+            ),
+        ),
+        BenchmarkCase(
+            name="guard_a",
+            kind=BugKind.WRONG_GUARD,
+            factory=_GuardModelA,
+            tests=(
+                ShapeTest(((2, 16),), (2, 2), name="big"),
+                ShapeTest(((2, 8),), (2, 4), name="small"),
+            ),
+        ),
+        BenchmarkCase(
+            name="guard_b",
+            kind=BugKind.WRONG_GUARD,
+            factory=_GuardModelB,
+            tests=(
+                ShapeTest(((2, 12),), (2, 3), name="big"),
+                ShapeTest(((2, 4),), (2, 6), name="small"),
+            ),
+        ),
+    ]
+
+
+def _materialize(model: nn.Module, fdef: ast.FunctionDef, source_model: nn.Module) -> nn.Module:
+    new_model = copy.deepcopy(model)
+    module_node = ast.Module(body=[fdef], type_ignores=[])
+    ast.fix_missing_locations(module_node)
+    code = compile(module_node, "<shapefix_benchmark>", "exec")
+    source_func = getattr(source_model.forward, "__func__", source_model.forward)
+    namespace = dict(getattr(source_func, "__globals__", {}))
+    exec(code, namespace)
+    new_func = namespace[fdef.name]
+    new_model.forward = types.MethodType(new_func, new_model)
+    return new_model
+
+
+def _apply_candidate(model: nn.Module, candidate: Candidate) -> nn.Module:
+    base_fdef, _ = get_forward_ast(model)
+    new_model, new_fdef = apply_edits(model, base_fdef, candidate.edits)
+    return _materialize(new_model, new_fdef, model)
+
+
+def evaluate_case(case: BenchmarkCase, top_k: int = 3) -> CaseResult:
+    """对一个 case 注入 bug、运行修复，并执行真实 PyTorch 验证。"""
+    started = time.perf_counter()
+    correct = case.factory()
+    correct_ok = all(run_shape_test(correct, test).ok for test in case.tests)
+    buggy = inject(correct, case.kind)
+    buggy_results = [run_shape_test(buggy, test) for test in case.tests]
+    buggy_failures = [
+        test.label()
+        for test, result in zip(case.tests, buggy_results, strict=True)
+        if not result.ok
+    ]
+    repair_started = time.perf_counter()
+    try:
+        result = repair_model(buggy, RepairSpec(tests=list(case.tests)))
+    except Exception as exc:  # noqa: BLE001 - 评测需要记录而不是中断
+        return CaseResult(
+            name=case.name,
+            kind=str(case.kind),
+            correct_ok=correct_ok,
+            buggy_fails=bool(buggy_failures),
+            repair_status="error",
+            candidate_count=0,
+            top1_eager=False,
+            topk_eager=False,
+            eager_verified=0,
+            searched=0,
+            buggy_failures=buggy_failures,
+            error=f"{type(exc).__name__}: {exc}",
+            repair_seconds=time.perf_counter() - repair_started,
+            total_seconds=time.perf_counter() - started,
+        )
+    repair_seconds = time.perf_counter() - repair_started
+    candidate_checks: list[bool] = []
+    for candidate in result.candidates:
+        try:
+            materialized = _apply_candidate(buggy, candidate)
+        except Exception:  # noqa: BLE001 - 候选无法应用即记为未通过
+            candidate_checks.append(False)
+            continue
+        candidate_checks.append(all(run_shape_test(materialized, test).ok for test in case.tests))
+    return CaseResult(
+        name=case.name,
+        kind=str(case.kind),
+        correct_ok=correct_ok,
+        buggy_fails=bool(buggy_failures),
+        repair_status=result.status,
+        candidate_count=len(result.candidates),
+        top1_eager=bool(candidate_checks and candidate_checks[0]),
+        topk_eager=any(candidate_checks[:top_k]),
+        eager_verified=sum(candidate_checks),
+        searched=result.searches,
+        top1_edit=result.candidates[0].describe() if result.candidates else "",
+        buggy_failures=buggy_failures,
+        repair_seconds=repair_seconds,
+        total_seconds=time.perf_counter() - started,
+    )
+
+
+def summarize(results: list[CaseResult], top_k: int) -> dict[str, object]:
+    cases = len(results)
+    return {
+        "cases": cases,
+        "top_k": top_k,
+        "correct_ok": sum(result.correct_ok for result in results),
+        "buggy_fails": sum(result.buggy_fails for result in results),
+        "shape_repaired": sum(result.repair_status == "repaired" for result in results),
+        "top1": sum(result.top1_eager for result in results),
+        "topk": sum(result.topk_eager for result in results),
+        "mean_candidates": (
+            sum(result.candidate_count for result in results) / cases if cases else 0.0
+        ),
+        "mean_repair_seconds": (
+            sum(result.repair_seconds for result in results) / cases if cases else 0.0
+        ),
+        "mean_total_seconds": (
+            sum(result.total_seconds for result in results) / cases if cases else 0.0
+        ),
+    }
+
+
+def evaluate_benchmark(
+    cases: list[BenchmarkCase] | None = None, top_k: int = 3
+) -> tuple[list[CaseResult], dict[str, object]]:
+    selected = cases if cases is not None else build_cases()
+    results = [evaluate_case(case, top_k=top_k) for case in selected]
+    return results, summarize(results, top_k)
+
+
+def run_benchmark(*, as_json: bool = False, top_k: int = 3) -> int:
+    results, summary = evaluate_benchmark(top_k=top_k)
+    if as_json:
+        print(
+            json.dumps(
+                {"summary": summary, "cases": [asdict(result) for result in results]},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    console = Console(width=120)
+    table = Table(title=f"ShapeFix repair benchmark (top-{top_k})")
+    table.add_column("case")
+    table.add_column("kind")
+    table.add_column("status")
+    table.add_column("cand", justify="right")
+    table.add_column("top1")
+    table.add_column("topk")
+    table.add_column("eager", justify="right")
+    table.add_column("time(s)", justify="right")
+    for result in results:
+        table.add_row(
+            result.name,
+            result.kind,
+            result.repair_status,
+            str(result.candidate_count),
+            "Y" if result.top1_eager else "N",
+            "Y" if result.topk_eager else "N",
+            f"{result.eager_verified}/{result.candidate_count}",
+            f"{result.total_seconds:.3f}",
+        )
+    console.print(table)
+    console.print(
+        f"cases: {summary['cases']}, correct models: {summary['correct_ok']}, "
+        f"injected failures: {summary['buggy_fails']}, shape repaired: "
+        f"{summary['shape_repaired']}, eager top1: {summary['top1']}, "
+        f"eager top{top_k}: {summary['topk']}, "
+        f"mean repair time: {summary['mean_repair_seconds']:.3f}s"
+    )
+    return 0

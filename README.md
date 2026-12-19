@@ -191,6 +191,46 @@ shapefix repair examples/repair.py:CustomModuleModel --target-shape 2,16 --expec
 详细介绍和限制见 [docs/repair.md](docs/repair.md)。当前没有实现的包括动态循环/循环边界修改、
 `permute/unsqueeze/squeeze/expand` 插入、频谱排序、Delta Debugging 最小化等。
 
+## 评测
+
+`shapefix eval` 会运行内置的 bug 注入修复评测：
+
+```powershell
+shapefix eval
+shapefix eval --json
+shapefix eval --top-k 3
+```
+
+当前第一批包含 10 个 case，覆盖 5 类当前支持的注入：
+
+- `Linear.in_features`；
+- `Conv.in_channels`；
+- `view/reshape` 目标；
+- 显式 `matmul` 参数上的 `transpose`；
+- `if` guard 反转。
+
+评测流程：
+
+```
+正确模型 -> 注入已知错误 -> shapefix repair
+  -> 取出候选 edits -> 应用到模型副本
+  -> 真实 PyTorch 执行 -> 检查异常和输出形状
+  -> 统计 top-1/top-k、候选数、耗时
+```
+
+当前首批结果：
+
+```
+cases: 10
+correct models pass: 10/10
+injected failures: 10/10
+shape-level repaired: 10/10
+eager top-1: 10/10
+eager top-3: 10/10
+```
+
+详细 case、指标和限制见 [docs/eval.md](docs/eval.md)。该评测目前仍是小规模基线，不包含真实大规模模型、误报率或消融实验。
+
 ## 里程碑
 
 | 周 | 目标 |

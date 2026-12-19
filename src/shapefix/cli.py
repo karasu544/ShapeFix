@@ -64,6 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
     repair.add_argument("--max-edits", type=int, default=2, help="最多组合多少个编辑")
     repair.add_argument("--json", action="store_true", help="以 JSON 输出")
 
+    benchmark = sub.add_parser("eval", help="运行内置 bug 注入修复评测")
+    benchmark.add_argument("--json", action="store_true", help="以 JSON 输出")
+    benchmark.add_argument("--top-k", type=int, default=3, help="统计 top-k 修复率")
+
     return parser
 
 
@@ -93,6 +97,10 @@ def main(argv: list[str] | None = None) -> int:
             max_edits=args.max_edits,
             target_condition=args.target_condition,
         )
+    if args.command == "eval":
+        from shapefix.eval.benchmark import run_benchmark
+
+        return run_benchmark(as_json=args.json, top_k=args.top_k)
     parser.error(f"unknown command: {args.command}")
     return 2
 
