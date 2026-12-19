@@ -126,7 +126,7 @@ class BranchLinear(nn.Module):
 
 
 class CustomBlock(nn.Module):
-    """阶段一可内联的直线自定义子模块。"""
+    """当前可内联的直线自定义子模块。"""
 
     def __init__(self) -> None:
         super().__init__()

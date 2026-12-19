@@ -1,4 +1,7 @@
-"""反例：从 Z3 模型得到具体输入形状，并用真实 PyTorch 执行验证。"""
+"""反例：从 Z3 模型得到具体输入形状，并用真实 PyTorch 执行验证。
+
+当前版本未实现反例生成与验证；数据结构保留供后续或外部扩展使用。
+"""
 
 from __future__ import annotations
 
@@ -9,7 +12,7 @@ from shapefix.analysis.errors import ShapeError
 
 @dataclass
 class CounterExample:
-    """一个具体反例。
+    """一个具体反例的数据结构（当前仅保留类型定义）。
 
     ``assignment`` 是形状变量的取值，例如 ``{"B": 1, "S": 128}``；
     ``shape`` 是据此算出的出错张量形状。
@@ -25,12 +28,12 @@ class CounterExample:
 def generate(
     error: ShapeError, var_names: list[str], *, minimize: bool = True
 ) -> CounterExample | None:
-    """TODO(W3): 求解 -> 取模型 -> 映射为具体形状。不可满足返回 None。"""
-    raise NotImplementedError("W3")
+    """从错误约束求解具体输入形状；当前未实现。"""
+    raise NotImplementedError("反例生成当前未实现")
 
 
 def verify(
     example: CounterExample, module: object, input_shapes: list[tuple[int, ...]]
 ) -> CounterExample:
-    """TODO(W3): 用真实 PyTorch 执行，确认反例确实触发异常。"""
-    raise NotImplementedError("W3")
+    """用真实 PyTorch 执行确认反例；当前未实现。"""
+    raise NotImplementedError("反例验证当前未实现")

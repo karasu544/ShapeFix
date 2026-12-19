@@ -38,7 +38,8 @@ def embedding(
 def embedding_bag(
     ins: list[AbsVal], args: tuple[Any, ...], kwargs: dict[str, Any], ctx: Any
 ) -> list[AbsVal]:
-    raise NotImplementedError("W2")
+    """EmbeddingBag 当前未实现，交由分析器标记为未知算子。"""
+    raise NotImplementedError("embedding_bag 当前未实现")
 
 
 @register(
@@ -235,5 +236,5 @@ def interpolate(
 
 @register("lstm", "gru", "rnn")
 def rnn(ins: list[AbsVal], args: tuple[Any, ...], kwargs: dict[str, Any], ctx: Any) -> list[AbsVal]:
-    """TODO: RNN/LSTM/GRU 形状复杂，先退化为 ⊤。"""
-    raise NotImplementedError("W2")
+    """RNN/LSTM/GRU 形状复杂，当前未建模，交由分析器标记为未知算子。"""
+    raise NotImplementedError("RNN/LSTM/GRU 当前未实现")

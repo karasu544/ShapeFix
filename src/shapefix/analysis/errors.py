@@ -24,7 +24,7 @@ class ShapeError:
     """一个形状错误候选。
 
     ``constraint`` 保存 "前置条件不成立" 的约束（Z3 BoolRef 或自定义表达式），
-    供 ``solver`` 判定可满足性并生成反例。
+    供 ``solver`` 做可满足性与蕴含检查。
     """
 
     node: str

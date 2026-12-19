@@ -1,4 +1,4 @@
-"""用真实 PyTorch 执行一段前向，返回捕获到的异常（用于验证反例）。"""
+"""用真实 PyTorch 执行一段前向，供 eager 验证与修复 benchmark 使用。"""
 
 from __future__ import annotations
 

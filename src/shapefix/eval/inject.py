@@ -1,16 +1,16 @@
 """bug 注入：把一个正确模型改造成带形状错误的版本。
 
-注入算子（对应报告中的 8 类）
------------------------------
-1. 删除一个 ``unsqueeze`` / ``squeeze``
-2. 交换 ``permute`` 的两个维度
-3. 修改 ``reshape`` 的目标（保持元素总数不变或不等）
-4. 修改 ``linear`` 的 ``in_features``
-5. 修改卷积通道数
-6. 修改 ``cat`` 的 dim
-7. 删除一次 ``transpose``
-8. 把 batch 维替换成错误变量
-9. 反转一个 ``if`` 条件（用于测试 guard 候选）
+当前已实现的注入类型
+--------------------
+- 修改 ``Linear.in_features``；
+- 修改 ``Conv.in_channels``；
+- 修改 ``view/reshape`` 的目标常量；
+- 删除显式 ``matmul`` 参数上的 ``transpose``；
+- 反转一个 ``if`` 条件。
+
+``BugKind`` 中还保留 ``drop_unsqueeze``、``swap_permute``、``wrong_cat_dim``、
+``wrong_batch`` 等后续注入类型；当前修复器还没有对应候选，调用这些类型会抛出
+``NotImplementedError``。
 """
 
 from __future__ import annotations

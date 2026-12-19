@@ -42,5 +42,9 @@ def node_shape_table(
 def example_inputs_of(
     module: nn.Module, spec: list[tuple[str, ...]], nvars: int
 ) -> tuple[torch.Tensor, ...]:
-    """TODO(W1): 按输入规格生成用于追踪的具体输入张量。"""
-    raise NotImplementedError
+    """按输入规格生成用于追踪的具体输入张量。
+
+    当前追踪输入统一由 :func:`shapefix.frontend.loader.make_example_inputs`
+    构造；本函数尚未实现，保留函数签名供后续接口使用。
+    """
+    raise NotImplementedError("当前请使用 shapefix.frontend.loader.make_example_inputs")

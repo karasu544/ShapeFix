@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "shapefix"
 version = "0.1.0"
-description = "PyTorch 计算图的张量形状抽象解释、反例生成与修复合成"
+description = "PyTorch 计算图的张量形状抽象解释、契约推断与修复合成"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "shapefix" }]
@@ -56,7 +56,6 @@ testpaths = ["tests"]
 addopts = "-q"
 markers = [
   "slow: 需要真实模型或较长运行时间的测试",
-  "spec: 待实现的行为规格测试（实现后去掉 skip）",
 ]
 
 [tool.ruff]

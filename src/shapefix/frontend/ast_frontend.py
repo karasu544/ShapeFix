@@ -1,4 +1,4 @@
-"""基于 Python AST 的路径敏感形状契约推断（支持 if / for / while）。"""
+"""基于 Python AST 的路径敏感形状分析与受限内联（支持 if / for / while）。"""
 
 from __future__ import annotations
 
@@ -185,7 +185,7 @@ def _get_callable_ast(func: Any, label: str) -> tuple[ast.FunctionDef, dict[str,
 
 
 def _is_straight_line_function(fdef: ast.FunctionDef) -> bool:
-    """阶段一限制：单基本块、没有分支/循环、只有一个末尾 return。"""
+    """受限内联限制：单基本块、没有分支/循环、只有一个末尾 return。"""
     returns = [node for node in ast.walk(fdef) if isinstance(node, ast.Return)]
     if len(returns) != 1:
         return False
@@ -451,10 +451,10 @@ class _Interpreter:
         *,
         label: str,
     ) -> Any:
-        """阶段一：内联直线代码的自定义模块/辅助方法。"""
+        """受限内联：内联直线代码的自定义模块/辅助方法。"""
         fdef, globals_ = _get_callable_ast(func, label)
         if not _is_straight_line_function(fdef):
-            raise UnsupportedError(f"{label} 含分支/循环或不是单 return，阶段一暂不支持")
+            raise UnsupportedError(f"{label} 含分支/循环或不是单 return，受限内联暂不支持")
         function = getattr(func, "__func__", func)
         key = (id(function), id(self_obj))
         if key in self.call_stack:
@@ -487,10 +487,10 @@ class _Interpreter:
             self._bind_call_args(fdef, state, self_obj, args, kwargs, label)
             states = self.exec_stmts(fdef.body, state)
             if len(states) != 1:
-                raise UnsupportedError(f"{label} 展开后产生多条路径，阶段一暂不支持")
+                raise UnsupportedError(f"{label} 展开后产生多条路径，受限内联暂不支持")
             result_state = states[0]
             if not result_state.returned:
-                raise UnsupportedError(f"{label} 没有 return，阶段一暂不支持")
+                raise UnsupportedError(f"{label} 没有 return，受限内联暂不支持")
             return result_state.output
         finally:
             self.call_stack.pop()
