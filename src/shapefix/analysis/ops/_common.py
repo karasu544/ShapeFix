@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from shapefix.analysis.errors import ErrKind, ShapeError
 from shapefix.domain.poly import Poly
-from shapefix.domain.value import TOP, AbsInt, Dim, dim_mul
+from shapefix.domain.value import TOP, AbsInt, Dim, dim_add, dim_mul
 
 
 def is_top(d: Dim) -> bool:
@@ -17,12 +18,35 @@ def is_one(d: Dim) -> bool:
     return isinstance(d, Poly) and d.is_const() and d.const_value() == 1
 
 
+def to_int(value: Any) -> int | None:
+    """把 int / AbsInt / 常量 Poly / 整数值 float 转成 int；否则 None。"""
+    if isinstance(value, AbsInt):
+        value = value.value
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, Poly) and value.is_const():
+        return value.const_value()
+    return None
+
+
+def dim_to_int(d: Dim) -> int | None:
+    if isinstance(d, Poly) and d.is_const():
+        return d.const_value()
+    return None
+
+
 def to_dim(value: Any, ctx: Any) -> Dim:
     """把 AbsInt / int 统一成 Dim；认不出来的退化为 ⊤。"""
     if isinstance(value, AbsInt):
         return value.value
     if isinstance(value, int):
         return ctx.const(value)
+    if isinstance(value, float) and value.is_integer():
+        return ctx.const(int(value))
     return TOP
 
 
@@ -51,6 +75,11 @@ def prod(dims: tuple[Dim, ...], ctx: Any) -> Dim:
     return result
 
 
+def op_name(ctx: Any) -> str:
+    target = ctx.node.target
+    return target if isinstance(target, str) else getattr(target, "__name__", str(target))
+
+
 def emit(
     ctx: Any, kind: ErrKind, message: str, *, op: str | None = None, constraint: Any = None
 ) -> None:
@@ -65,6 +94,17 @@ def emit(
             blame=tuple(n.name for n in node.all_input_nodes),
         )
     )
+
+
+def check_dim_eq(
+    ctx: Any, a: Dim, b: Dim, kind: ErrKind, message: str, *, op: str | None = None
+) -> str:
+    status = dim_status(a, b)
+    if status == "bad":
+        emit(ctx, kind, message, op=op)
+    elif status == "maybe":
+        emit(ctx, kind, message + " (maybe)", op=op, constraint=("eq", a, b))
+    return status
 
 
 def broadcast(s1: tuple[Dim, ...], s2: tuple[Dim, ...], ctx: Any) -> tuple[Dim, ...]:
@@ -94,3 +134,52 @@ def broadcast(s1: tuple[Dim, ...], s2: tuple[Dim, ...], ctx: Any) -> tuple[Dim, 
             )
             out.append(TOP)
     return tuple(out)
+
+
+def normalize_dim(dim: int, rank: int) -> int | None:
+    if rank <= 0:
+        return None
+    if -rank <= dim < rank:
+        return dim % rank
+    return None
+
+
+def int_tuple(value: Any, n: int, default: int | None = None) -> tuple[int, ...] | None:
+    """把 int / int 序列规范化为长度 n 的整数元组。"""
+    if value is None:
+        value = default
+    if value is None:
+        return None
+    if isinstance(value, (tuple, list)):
+        vals: list[int] = []
+        for v in value:
+            iv = to_int(v)
+            if iv is None:
+                return None
+            vals.append(iv)
+        return tuple(vals) if len(vals) == n else None
+    iv = to_int(value)
+    if iv is None:
+        return None
+    return (iv,) * n
+
+
+def spatial_out(
+    dim: Dim,
+    k: int,
+    s: int,
+    p: int,
+    dil: int,
+    ctx: Any,
+    *,
+    ceil_mode: bool = False,
+) -> Dim:
+    """卷积 / 池化的空间维输出。符号维且 stride>1 时退化为 ⊤。"""
+    c = dim_to_int(dim)
+    if c is not None:
+        num = c + 2 * p - dil * (k - 1) - 1
+        out = math.ceil(num / s) + 1 if ceil_mode else math.floor(num / s) + 1
+        return ctx.const(max(out, 0))
+    if s == 1:
+        return dim_add(dim, ctx.const(2 * p - dil * (k - 1)))
+    return TOP
