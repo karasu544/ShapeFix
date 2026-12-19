@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-MAX_DEG = 3
+MAX_DEG = 4
 
 
 @dataclass(frozen=True)

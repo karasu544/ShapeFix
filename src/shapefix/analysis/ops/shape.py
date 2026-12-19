@@ -62,7 +62,13 @@ def view(
     lhs = prod(x.shape, ctx)
     rhs = prod(tuple(target), ctx)
     if isinstance(lhs, Poly) and isinstance(rhs, Poly) and lhs != rhs:
-        emit(ctx, ErrKind.NUMEL, f"元素数 {lhs} != {rhs}", op="view")
+        emit(
+            ctx,
+            ErrKind.NUMEL,
+            f"元素数 {lhs} != {rhs}",
+            op="view",
+            constraint=("eq", lhs, rhs),
+        )
 
     return [AbsTensor(shape=tuple(target), dtype=x.dtype, device=x.device)]
 

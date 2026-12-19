@@ -32,6 +32,7 @@ class AnalyzeContext:
     spec: SymbolicSpec
     errors: list[ShapeError] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
+    assumptions: list[Any] = field(default_factory=list)
     node: Node | None = None
     module: Any = None  # call_module 时是子模块，否则 None
 
@@ -84,10 +85,14 @@ def collect_tensors(value: Any) -> list[AbsTensor]:
 
 
 def analyze_graph(
-    gm: GraphModule, spec: SymbolicSpec
+    gm: GraphModule,
+    spec: SymbolicSpec,
+    *,
+    ctx: AnalyzeContext | None = None,
 ) -> tuple[dict[str, AbsVal], list[ShapeError]]:
     env: dict[str, AbsVal] = {}
-    ctx = AnalyzeContext(gm=gm, spec=spec)
+    if ctx is None:
+        ctx = AnalyzeContext(gm=gm, spec=spec)
     placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
     if len(placeholders) != len(spec.inputs):
         raise ValueError(
@@ -134,15 +139,13 @@ def analyze_graph(
 
 
 def run_analyze(target: str, input_shapes: list[str], as_json: bool) -> int:
-    import importlib.util
     import json
-    from pathlib import Path
 
-    import torch
     from rich.console import Console
     from rich.table import Table
 
     from shapefix.frontend.lift import build_spec
+    from shapefix.frontend.loader import load_model, make_example_inputs
     from shapefix.frontend.trace import trace_module
 
     console = Console()
@@ -153,26 +156,14 @@ def run_analyze(target: str, input_shapes: list[str], as_json: bool) -> int:
         return 2
 
     # 2. 加载 file:Class
-    path_str, _, class_name = target.rpartition(":")
-    if not path_str:
-        console.print("[red]target 格式应为 文件:类名[/red]")
+    try:
+        model = load_model(target)
+    except Exception as exc:
+        console.print(f"[red]{exc}[/red]")
         return 2
-    path = Path(path_str)
-    mod_spec = importlib.util.spec_from_file_location("_shapefix_target", path)
-    if mod_spec is None or mod_spec.loader is None:
-        console.print(f"[red]无法加载 {path}[/red]")
-        return 2
-    module = importlib.util.module_from_spec(mod_spec)
-    mod_spec.loader.exec_module(module)
-
-    obj = getattr(module, class_name, None)
-    if obj is None:
-        console.print(f"[red]{path} 中没有 {class_name}[/red]")
-        return 2
-    model = obj() if isinstance(obj, type) else obj
 
     # 3. 示例输入：符号维默认取 2
-    example_inputs = tuple(torch.randn(*_concrete_shape(s)) for s in input_shapes)
+    example_inputs = make_example_inputs(input_shapes)
 
     # 4. trace -> spec -> analyze
     gm = trace_module(model, example_inputs)
@@ -206,15 +197,6 @@ def run_analyze(target: str, input_shapes: list[str], as_json: bool) -> int:
             console.print("[green]no shape errors[/green]")
 
     return 1 if errors else 0
-
-
-def _concrete_shape(raw: str, symbol_default: int = 2) -> tuple[int, ...]:
-    out = []
-    for token in raw.split(","):
-        token = token.strip()
-        if token:
-            out.append(int(token) if token.isdigit() else symbol_default)
-    return tuple(out)
 
 
 def _shape_text(value: AbsVal) -> str:

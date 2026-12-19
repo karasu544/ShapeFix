@@ -1,0 +1,19 @@
+"""形状契约推断。"""
+
+from shapefix.contracts.infer import (
+    Contract,
+    contract_to_json,
+    format_constraint,
+    format_contract,
+    infer_contract,
+    run_contract,
+)
+
+__all__ = [
+    "Contract",
+    "contract_to_json",
+    "format_constraint",
+    "format_contract",
+    "infer_contract",
+    "run_contract",
+]

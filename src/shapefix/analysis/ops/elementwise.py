@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from shapefix.analysis.ops._common import broadcast
+from shapefix.analysis.ops._common import broadcast, op_name, to_dim
 from shapefix.analysis.registry import register
-from shapefix.domain.value import TOP, AbsInt, AbsTensor, AbsVal
+from shapefix.domain.value import TOP, AbsBool, AbsInt, AbsTensor, AbsVal
 
 
 @register(
@@ -66,7 +66,18 @@ def elementwise(
 ) -> list[AbsVal]:
     tensors = [t for t in ins if isinstance(t, AbsTensor)]
     if not tensors:
-        # 标量之间的比较/运算（如 torch._assert 里的 eq），形状分析不需要具体值
+        # 标量 / 维度值之间的比较：保留成符号布尔约束（供断言与契约推断）
+        name = op_name(ctx)
+        if name in {"eq", "ne", "lt", "le", "gt", "ge"} and len(args) >= 2:
+            return [
+                AbsBool(
+                    constraint=(
+                        name,
+                        to_dim(args[0], ctx),
+                        to_dim(args[1], ctx),
+                    )
+                )
+            ]
         return [AbsInt(TOP)]
 
     # 一元：relu / dropout / neg / clamp(min,max 为常量) ...
@@ -120,5 +131,10 @@ def stochastic_depth(
 def torch_assert(
     ins: list[AbsVal], args: tuple[Any, ...], kwargs: dict[str, Any], ctx: Any
 ) -> list[AbsVal]:
-    """torch._assert 只做运行时断言，不产生张量。"""
+    """torch._assert 不产生张量；在契约推断中把条件记成假设。"""
+    cond = args[0] if args else None
+    if isinstance(cond, AbsBool) and cond.constraint is not None:
+        ctx.assumptions.append(cond.constraint)
+    elif cond is False:
+        ctx.assumptions.append(("false",))
     return [None]

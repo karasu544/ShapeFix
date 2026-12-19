@@ -101,7 +101,7 @@ def check_dim_eq(
 ) -> str:
     status = dim_status(a, b)
     if status == "bad":
-        emit(ctx, kind, message, op=op)
+        emit(ctx, kind, message, op=op, constraint=("eq", a, b))
     elif status == "maybe":
         emit(ctx, kind, message + " (maybe)", op=op, constraint=("eq", a, b))
     return status
@@ -122,7 +122,13 @@ def broadcast(s1: tuple[Dim, ...], s2: tuple[Dim, ...], ctx: Any) -> tuple[Dim, 
         elif is_one(b) or a == b:
             out.append(a)
         elif isinstance(a, Poly) and isinstance(b, Poly) and a.is_const() and b.is_const():
-            emit(ctx, ErrKind.BROADCAST, f"{a} 与 {b} 无法广播", op="broadcast")
+            emit(
+                ctx,
+                ErrKind.BROADCAST,
+                f"{a} 与 {b} 无法广播",
+                op="broadcast",
+                constraint=("broadcast", a, b),
+            )
             out.append(TOP)
         else:
             emit(

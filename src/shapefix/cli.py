@@ -23,6 +23,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     analyze.add_argument("--json", action="store_true", help="以 JSON 输出")
 
+    contract = sub.add_parser("contract", help="推断模型的形状契约")
+    contract.add_argument("target", help="文件:类名，例如 examples/mlp.py:MLP")
+    contract.add_argument(
+        "--input-shape",
+        action="append",
+        default=[],
+        help="输入形状，用符号名表示要推断的维度，例如 B,C,H,W",
+    )
+    contract.add_argument("--json", action="store_true", help="以 JSON 输出")
+
     return parser
 
 
@@ -37,6 +47,10 @@ def main(argv: list[str] | None = None) -> int:
         from shapefix.analysis.engine import run_analyze
 
         return run_analyze(args.target, args.input_shape, args.json)
+    if args.command == "contract":
+        from shapefix.contracts.infer import run_contract
+
+        return run_contract(args.target, args.input_shape, args.json)
     parser.error(f"unknown command: {args.command}")
     return 2
 

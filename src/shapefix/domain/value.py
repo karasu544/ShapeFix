@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from shapefix.domain.poly import MAX_DEG, Poly
 
@@ -107,7 +108,14 @@ class AbsTuple:
     items: tuple[AbsVal, ...]
 
 
-AbsVal = AbsTensor | AbsInt | AbsTuple | None | _Top | _Bot
+@dataclass(frozen=True)
+class AbsBool:
+    """符号布尔值：保存一个形状约束，供断言/分支推断使用。"""
+
+    constraint: tuple[Any, ...] | None = None
+
+
+AbsVal = AbsTensor | AbsInt | AbsTuple | AbsBool | None | _Top | _Bot
 
 
 def join(a: AbsVal, b: AbsVal) -> AbsVal:
