@@ -8,17 +8,28 @@ ShapeFix 把 PyTorch 模型经 `torch.fx` 转为 SSA 形式的计算图，用多
 
 ## 环境
 
-- Python **3.13.2**，虚拟环境位于 `.venv/`
-- 该 venv 基于 `D:\新建文件夹\python.exe`，**请勿移动或删除该目录**，否则 venv 会失效
-- 包索引已指向清华镜像（配置在 `.venv\pip.ini`）
+- Python **>= 3.11**（开发和测试环境为 Python 3.13.2）
+- 依赖由 `pyproject.toml` 声明，推荐使用项目内 `.venv`
+- 目前仅在 CPU 版 PyTorch 环境中验证过
 
 ## 安装
 
+Windows PowerShell：
+
 ```powershell
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-# 需要真实模型做评测时
+# 需要真实模型评测依赖时
 pip install -e ".[bench]"
+```
+
+Linux / macOS：
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
 ```
 
 ## 常用命令
