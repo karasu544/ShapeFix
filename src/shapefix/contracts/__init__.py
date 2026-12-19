@@ -8,9 +8,11 @@ from shapefix.contracts.infer import (
     infer_contract,
     run_contract,
 )
+from shapefix.contracts.types import PathContract
 
 __all__ = [
     "Contract",
+    "PathContract",
     "contract_to_json",
     "format_constraint",
     "format_contract",

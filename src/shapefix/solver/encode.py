@@ -22,7 +22,7 @@ import z3
 from shapefix.analysis.errors import ShapeError
 from shapefix.domain.poly import Poly
 
-DEFAULT_TIMEOUT_MS = 500
+DEFAULT_TIMEOUT_MS = 5000
 
 
 def make_vars(nvars: int) -> list[z3.Int]:
@@ -51,38 +51,58 @@ def _dim_to_z3(d: Any, vars_: list[z3.Int]) -> z3.ArithRef | None:
     return None
 
 
+def _encode_one(c: Any, vars_: list[z3.Int]) -> z3.BoolRef | None:
+    if not isinstance(c, tuple) or not c:
+        return None
+    kind = c[0]
+    if kind == "false":
+        return z3.BoolVal(False)
+    if kind == "and":
+        parts = [_encode_one(x, vars_) for x in c[1:]]
+        if any(p is None for p in parts):
+            return None
+        return z3.And(*parts) if parts else z3.BoolVal(True)
+    if kind == "or":
+        parts = [_encode_one(x, vars_) for x in c[1:]]
+        if any(p is None for p in parts):
+            return None
+        return z3.Or(*parts) if parts else z3.BoolVal(False)
+    if kind == "not":
+        if len(c) != 2:
+            return None
+        inner = _encode_one(c[1], vars_)
+        return None if inner is None else z3.Not(inner)
+    if len(c) < 3:
+        return None
+    a = _dim_to_z3(c[1], vars_)
+    b = _dim_to_z3(c[2], vars_)
+    if a is None or b is None:
+        return None
+    if kind == "eq":
+        return a == b
+    if kind == "ne":
+        return a != b
+    if kind == "lt":
+        return a < b
+    if kind == "le":
+        return a <= b
+    if kind == "gt":
+        return a > b
+    if kind == "ge":
+        return a >= b
+    if kind == "broadcast":
+        return z3.Or(a == b, a == 1, b == 1)
+    return None
+
+
 def constraints_to_z3(constraints: list[Any], vars_: list[z3.Int]) -> list[z3.BoolRef] | None:
     """把约束列表编码成 Z3 布尔公式；遇到无法编码的约束返回 None。"""
     out: list[z3.BoolRef] = []
     for c in constraints:
-        if not isinstance(c, tuple) or not c:
+        encoded = _encode_one(c, vars_)
+        if encoded is None:
             return None
-        kind = c[0]
-        if kind == "false":
-            out.append(z3.BoolVal(False))
-            continue
-        if len(c) < 3:
-            return None
-        a = _dim_to_z3(c[1], vars_)
-        b = _dim_to_z3(c[2], vars_)
-        if a is None or b is None:
-            return None
-        if kind == "eq":
-            out.append(a == b)
-        elif kind == "ne":
-            out.append(a != b)
-        elif kind == "lt":
-            out.append(a < b)
-        elif kind == "le":
-            out.append(a <= b)
-        elif kind == "gt":
-            out.append(a > b)
-        elif kind == "ge":
-            out.append(a >= b)
-        elif kind == "broadcast":
-            out.append(z3.Or(a == b, a == 1, b == 1))
-        else:
-            return None
+        out.append(encoded)
     return out
 
 

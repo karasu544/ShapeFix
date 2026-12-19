@@ -1,0 +1,1027 @@
+"""基于 Python AST 的路径敏感形状契约推断（支持 if / for / while）。"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import inspect
+import textwrap
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+from torch import nn
+
+from shapefix.analysis.engine import collect_tensors
+from shapefix.analysis.errors import ShapeError
+from shapefix.analysis.registry import MODULE_OPS, OP_ALIASES, TRANSFER, transfer_for
+from shapefix.contracts.types import Contract, PathContract
+from shapefix.domain.poly import Poly
+from shapefix.domain.value import (
+    TOP,
+    AbsBool,
+    AbsInt,
+    AbsTensor,
+    AbsTuple,
+    AbsVal,
+    Dim,
+    dim_add,
+    dim_mul,
+)
+from shapefix.frontend.lift import SymbolicSpec
+from shapefix.solver.encode import check_constraints
+
+
+class UnsupportedError(Exception):
+    """AST 前端不支持的语法/语义。"""
+
+
+# ---------------------------------------------------------------------------
+# 约束辅助
+# ---------------------------------------------------------------------------
+
+
+def _negate(c: Any) -> Any:
+    if not isinstance(c, tuple) or not c:
+        return ("not", c)
+    kind = c[0]
+    if kind == "eq":
+        return ("ne", c[1], c[2])
+    if kind == "ne":
+        return ("eq", c[1], c[2])
+    if kind == "lt":
+        return ("ge", c[1], c[2])
+    if kind == "le":
+        return ("gt", c[1], c[2])
+    if kind == "gt":
+        return ("le", c[1], c[2])
+    if kind == "ge":
+        return ("lt", c[1], c[2])
+    if kind == "not":
+        return c[1]
+    if kind == "and":
+        return ("or", *[_negate(x) for x in c[1:]])
+    if kind == "or":
+        return ("and", *[_negate(x) for x in c[1:]])
+    return ("not", c)
+
+
+def _and_list(cs: list[Any]) -> Any | None:
+    if not cs:
+        return None
+    if len(cs) == 1:
+        return cs[0]
+    return ("and", *cs)
+
+
+def _or_list(cs: list[Any]) -> Any | None:
+    if not cs:
+        return None
+    if len(cs) == 1:
+        return cs[0]
+    return ("or", *cs)
+
+
+def _dedupe(cs: list[Any]) -> list[Any]:
+    seen: set[str] = set()
+    out: list[Any] = []
+    for c in cs:
+        key = repr(c)
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 状态与调用上下文
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _State:
+    env: dict[str, Any] = field(default_factory=dict)
+    pc: list[Any] = field(default_factory=list)
+    pre: list[Any] = field(default_factory=list)
+    hard: list[ShapeError] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
+    returned: bool = False
+    output: Any = None
+    control: str | None = None
+
+    def clone(self) -> _State:
+        return _State(
+            env=dict(self.env),
+            pc=list(self.pc),
+            pre=list(self.pre),
+            hard=list(self.hard),
+            unknown=list(self.unknown),
+            returned=self.returned,
+            output=self.output,
+            control=self.control,
+        )
+
+
+@dataclass
+class _CallCtx:
+    spec: SymbolicSpec
+    node: Any
+    module: Any = None
+    errors: list[ShapeError] = field(default_factory=list)
+    assumptions: list[Any] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
+
+    @property
+    def nvars(self) -> int:
+        return self.spec.nvars
+
+    def const(self, c: int) -> Poly:
+        return Poly.const(self.nvars, c)
+
+    def emit(self, error: ShapeError) -> None:
+        self.errors.append(error)
+
+
+# ---------------------------------------------------------------------------
+# 前向源码解析
+# ---------------------------------------------------------------------------
+
+
+def _get_forward(model: nn.Module) -> tuple[ast.FunctionDef, dict[str, Any]]:
+    func = getattr(model, "forward", None)
+    if func is None:
+        raise UnsupportedError("模型没有 forward 方法")
+    target = getattr(func, "__func__", func)
+    globals_ = getattr(target, "__globals__", {})
+    try:
+        src = inspect.getsource(func)
+    except (OSError, TypeError) as exc:
+        raise UnsupportedError("无法读取 forward 源码") from exc
+    try:
+        tree = ast.parse(textwrap.dedent(src))
+    except SyntaxError as exc:
+        raise UnsupportedError("forward 源码解析失败") from exc
+    fdef = next(
+        (n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None
+    )
+    if fdef is None or not isinstance(fdef, ast.FunctionDef):
+        raise UnsupportedError("找不到 forward 定义")
+    return fdef, globals_
+
+
+def has_control_flow(model: nn.Module) -> bool:
+    try:
+        fdef, _ = _get_forward(model)
+    except UnsupportedError:
+        return False
+    return any(isinstance(n, (ast.If, ast.For, ast.While)) for n in ast.walk(fdef))
+
+
+# ---------------------------------------------------------------------------
+# 解释器
+# ---------------------------------------------------------------------------
+
+
+class _Interpreter:
+    def __init__(self, model: nn.Module, spec: SymbolicSpec, globals_: dict[str, Any]) -> None:
+        self.model = model
+        self.spec = spec
+        self.nvars = spec.nvars
+        self.globals = globals_
+        self.max_states = 256
+        self.max_loop_iters = 1000
+        self.max_while_iters = 1000
+        self.input_names: tuple[str, ...] = ()
+
+    # ---------- 基础 ----------
+
+    def _to_abs(self, value: Any) -> Any:
+        if isinstance(value, torch.Tensor):
+            return AbsTensor(
+                shape=tuple(Poly.const(self.nvars, int(d)) for d in value.shape),
+                dtype=str(value.dtype),
+                device=str(value.device),
+            )
+        return value
+
+    def _as_dim(self, value: Any) -> Dim | None:
+        if isinstance(value, AbsInt):
+            return value.value
+        if isinstance(value, Poly):
+            return value
+        if isinstance(value, bool):
+            return Poly.const(self.nvars, int(value))
+        if isinstance(value, int):
+            return Poly.const(self.nvars, value)
+        if isinstance(value, float) and value.is_integer():
+            return Poly.const(self.nvars, int(value))
+        return None
+
+    def _int_value(self, value: Any) -> int | None:
+        if isinstance(value, AbsInt):
+            value = value.value
+        if isinstance(value, Poly) and value.is_const():
+            return value.const_value()
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, int):
+            return value
+        return None
+
+    def _feasible(self, pc: list[Any]) -> bool:
+        sat, _ = check_constraints(pc, self.nvars)
+        return sat is not False
+
+    # ---------- 参数绑定 ----------
+
+    def bind_params(self, fdef: ast.FunctionDef, state: _State) -> None:
+        args = fdef.args.args
+        if not args:
+            raise UnsupportedError("forward 缺少参数")
+        self_name = args[0].arg
+        state.env[self_name] = self.model
+        params = args[1:]
+        inputs = list(self.spec.inputs)
+        if len(inputs) > len(params):
+            raise UnsupportedError("输入规格数量与 forward 参数数量不匹配")
+
+        defaults: dict[str, ast.expr] = {}
+        if fdef.args.defaults:
+            for a, d in zip(params[-len(fdef.args.defaults) :], fdef.args.defaults, strict=True):
+                defaults[a.arg] = d
+        for a, kw_default in zip(fdef.args.kwonlyargs, fdef.args.kw_defaults, strict=True):
+            if kw_default is not None:
+                state.env[a.arg] = self.eval_expr(kw_default, state)
+            else:
+                raise UnsupportedError(f"缺少关键字参数 {a.arg} 的形状规格")
+
+        names: list[str] = []
+        for i, a in enumerate(params):
+            names.append(a.arg)
+            if i < len(inputs):
+                state.env[a.arg] = inputs[i]
+            elif a.arg in defaults:
+                state.env[a.arg] = self.eval_expr(defaults[a.arg], state)
+            else:
+                raise UnsupportedError(f"缺少输入 {a.arg} 的形状规格")
+        self.input_names = tuple(names[: len(inputs)])
+
+    # ---------- 语句执行 ----------
+
+    def exec_stmts(self, stmts: list[ast.stmt], state: _State) -> list[_State]:
+        states = [state]
+        for stmt in stmts:
+            next_states: list[_State] = []
+            for s in states:
+                if s.returned or s.control is not None:
+                    next_states.append(s)
+                else:
+                    next_states.extend(self.exec_stmt(stmt, s))
+            states = next_states
+            if len(states) > self.max_states:
+                raise UnsupportedError("路径数超过上限")
+        return states
+
+    def exec_stmt(self, stmt: ast.stmt, state: _State) -> list[_State]:
+        if isinstance(stmt, ast.Pass):
+            return [state]
+        if isinstance(stmt, ast.Expr):
+            self.eval_expr(stmt.value, state)
+            return [state]
+        if isinstance(stmt, ast.Assign):
+            value = self.eval_expr(stmt.value, state)
+            for target in stmt.targets:
+                self.bind_target(target, value, state)
+            return [state]
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                self.bind_target(stmt.target, self.eval_expr(stmt.value, state), state)
+            return [state]
+        if isinstance(stmt, ast.AugAssign):
+            cur = self.eval_expr(stmt.target, state)
+            val = self.eval_expr(stmt.value, state)
+            result = self.eval_binop_values(stmt.op, cur, val, state)
+            self.bind_target(stmt.target, result, state)
+            return [state]
+        if isinstance(stmt, ast.Return):
+            value = self.eval_expr(stmt.value, state) if stmt.value is not None else None
+            state.returned = True
+            state.output = value
+            return [state]
+        if isinstance(stmt, ast.Assert):
+            test = self.eval_expr(stmt.test, state)
+            if isinstance(test, AbsBool) and test.constraint is not None:
+                state.pre.append(test.constraint)
+            elif isinstance(test, (bool, int)):
+                if not test:
+                    state.pre.append(("false",))
+            else:
+                raise UnsupportedError("不支持的 assert 条件")
+            return [state]
+        if isinstance(stmt, ast.If):
+            return self.exec_if(stmt, state)
+        if isinstance(stmt, ast.For):
+            return self.exec_for(stmt, state)
+        if isinstance(stmt, ast.While):
+            return self.exec_while(stmt, state)
+        if isinstance(stmt, ast.Break):
+            state.control = "break"
+            return [state]
+        if isinstance(stmt, ast.Continue):
+            state.control = "continue"
+            return [state]
+        if isinstance(stmt, ast.With):
+            return self.exec_stmts(stmt.body, state)
+        if isinstance(stmt, ast.Raise):
+            state.pre.append(("false",))
+            state.returned = True
+            state.output = None
+            return [state]
+        raise UnsupportedError(f"不支持的语句: {type(stmt).__name__}")
+
+    def bind_target(self, target: ast.expr, value: Any, state: _State) -> None:
+        if isinstance(target, ast.Name):
+            state.env[target.id] = value
+            return
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, AbsTuple):
+                vals = list(value.items)
+            elif isinstance(value, (tuple, list)):
+                vals = list(value)
+            else:
+                raise UnsupportedError("解包目标不支持的值")
+            if len(vals) != len(target.elts):
+                raise UnsupportedError("解包长度不一致")
+            for t, v in zip(target.elts, vals, strict=True):
+                self.bind_target(t, v, state)
+            return
+        raise UnsupportedError(f"不支持的赋值目标: {type(target).__name__}")
+
+    def exec_if(self, stmt: ast.If, state: _State) -> list[_State]:
+        test = self.eval_expr(stmt.test, state)
+        if isinstance(test, AbsBool):
+            c = test.constraint
+            if c is None:
+                raise UnsupportedError("未知条件")
+            true_s = state.clone()
+            true_s.pc.append(c)
+            false_s = state.clone()
+            false_s.pc.append(_negate(c))
+            out: list[_State] = []
+            if self._feasible(true_s.pc):
+                out.extend(self.exec_stmts(stmt.body, true_s))
+            if self._feasible(false_s.pc):
+                out.extend(self.exec_stmts(stmt.orelse, false_s))
+            return out
+        if isinstance(test, (bool, int)):
+            branch = stmt.body if bool(test) else stmt.orelse
+            return self.exec_stmts(branch, state)
+        raise UnsupportedError("if 条件不是形状/布尔值")
+
+    def exec_for(self, stmt: ast.For, state: _State) -> list[_State]:
+        iterable = self.eval_expr(stmt.iter, state)
+        if isinstance(iterable, (AbsTensor, AbsInt, AbsBool, Poly)) or iterable is TOP:
+            raise UnsupportedError("动态循环暂不支持（iter 是符号值）")
+        try:
+            items = list(iterable)
+        except TypeError as exc:
+            raise UnsupportedError("不支持的 for iterable") from exc
+
+        states = [state]
+        done: list[_State] = []
+        for item in items:
+            next_states: list[_State] = []
+            for s in states:
+                if s.returned:
+                    done.append(s)
+                    continue
+                if s.control == "break":
+                    s.control = None
+                    done.append(s)
+                    continue
+                if s.control == "continue":
+                    s.control = None
+                ns = s.clone()
+                self.bind_target(stmt.target, item, ns)
+                body_states = self.exec_stmts(stmt.body, ns)
+                for b in body_states:
+                    if b.control == "break":
+                        b.control = None
+                        done.append(b)
+                    elif b.control == "continue":
+                        b.control = None
+                        next_states.append(b)
+                    else:
+                        next_states.append(b)
+            states = next_states
+            if not states:
+                break
+            if len(states) + len(done) > self.max_states:
+                raise UnsupportedError("路径数超过上限")
+        return states + done
+
+    def exec_while(self, stmt: ast.While, state: _State) -> list[_State]:
+        states = [state]
+        done: list[_State] = []
+        iters = 0
+        while states:
+            iters += 1
+            if iters > self.max_while_iters:
+                raise UnsupportedError("while 循环超过展开上限")
+            next_states: list[_State] = []
+            for s in states:
+                if s.returned:
+                    done.append(s)
+                    continue
+                test = self.eval_expr(stmt.test, s)
+                if isinstance(test, AbsBool):
+                    raise UnsupportedError("符号 while 循环暂不支持")
+                if not bool(test):
+                    done.append(s)
+                    continue
+                body_states = self.exec_stmts(stmt.body, s.clone())
+                for b in body_states:
+                    if b.control == "break":
+                        b.control = None
+                        done.append(b)
+                    elif b.control == "continue":
+                        b.control = None
+                        next_states.append(b)
+                    else:
+                        next_states.append(b)
+            states = next_states
+            if len(states) + len(done) > self.max_states:
+                raise UnsupportedError("路径数超过上限")
+        return done
+
+    # ---------- 表达式执行 ----------
+
+    def eval_expr(self, node: ast.expr, state: _State) -> Any:
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id in state.env:
+                return state.env[node.id]
+            if node.id in self.globals:
+                return self._to_abs(self.globals[node.id])
+            if hasattr(builtins, node.id):
+                return getattr(builtins, node.id)
+            raise UnsupportedError(f"未知变量 {node.id}")
+        if isinstance(node, ast.Attribute):
+            base = self.eval_expr(node.value, state)
+            return self.get_attr(base, node.attr)
+        if isinstance(node, ast.BinOp):
+            left = self.eval_expr(node.left, state)
+            right = self.eval_expr(node.right, state)
+            return self.eval_binop_values(node.op, left, right, state)
+        if isinstance(node, ast.UnaryOp):
+            return self.eval_unary(node, state)
+        if isinstance(node, ast.BoolOp):
+            return self.eval_boolop(node, state)
+        if isinstance(node, ast.Compare):
+            return self.eval_compare(node, state)
+        if isinstance(node, ast.Call):
+            return self.eval_call(node, state)
+        if isinstance(node, ast.Subscript):
+            return self.eval_subscript(node, state)
+        if isinstance(node, ast.Tuple):
+            return tuple(self.eval_expr(e, state) for e in node.elts)
+        if isinstance(node, ast.List):
+            return [self.eval_expr(e, state) for e in node.elts]
+        if isinstance(node, ast.Dict):
+            return {
+                self.eval_expr(k, state): self.eval_expr(v, state)
+                for k, v in zip(node.keys, node.values, strict=True)
+                if k is not None
+            }
+        if isinstance(node, ast.Slice):
+            return self.eval_slice(node, state)
+        if isinstance(node, ast.IfExp):
+            test = self.eval_expr(node.test, state)
+            if isinstance(test, AbsBool):
+                raise UnsupportedError("条件表达式暂不支持")
+            return self.eval_expr(node.body if test else node.orelse, state)
+        if isinstance(node, ast.Starred):
+            raise UnsupportedError("不支持 *args")
+        raise UnsupportedError(f"不支持的表达式: {type(node).__name__}")
+
+    def get_attr(self, base: Any, attr: str) -> Any:
+        if isinstance(base, nn.Module):
+            try:
+                value = getattr(base, attr)
+            except AttributeError as exc:
+                raise UnsupportedError(f"模块没有属性 {attr}") from exc
+            return self._to_abs(value)
+        if isinstance(base, AbsTensor):
+            if attr == "shape":
+                return AbsTuple(tuple(AbsInt(d) for d in base.shape))
+            if attr == "ndim":
+                return AbsInt(Poly.const(self.nvars, base.rank))
+            if attr == "T":
+                return AbsTensor(tuple(reversed(base.shape)), base.dtype, base.device)
+            if attr == "mT":
+                if base.rank < 2:
+                    return TOP
+                sh = list(base.shape)
+                sh[-1], sh[-2] = sh[-2], sh[-1]
+                return AbsTensor(tuple(sh), base.dtype, base.device)
+            if attr in ("dtype", "device", "is_cuda"):
+                return getattr(base, attr)
+            if attr == "real":
+                return base
+            raise UnsupportedError(f"张量不支持属性 {attr}")
+        if isinstance(base, AbsTuple):
+            if attr == "values" and base.items:
+                return base.items[0]
+            if attr == "indices" and len(base.items) > 1:
+                return base.items[1]
+            raise UnsupportedError(f"元组不支持属性 {attr}")
+        if isinstance(base, AbsInt):
+            if attr == "item":
+                return base
+            raise UnsupportedError(f"维度值不支持属性 {attr}")
+        try:
+            value = getattr(base, attr)
+        except AttributeError as exc:
+            raise UnsupportedError(f"对象没有属性 {attr}") from exc
+        return self._to_abs(value)
+
+    def eval_slice(self, node: ast.Slice, state: _State) -> slice:
+        def one(x: ast.expr | None) -> int | None:
+            if x is None:
+                return None
+            v = self.eval_expr(x, state)
+            iv = self._int_value(v)
+            if iv is None:
+                raise UnsupportedError("符号切片暂不支持")
+            return iv
+
+        return slice(one(node.lower), one(node.upper), one(node.step))
+
+    def eval_subscript(self, node: ast.Subscript, state: _State) -> Any:
+        base = self.eval_expr(node.value, state)
+        idx = self.eval_expr(node.slice, state)
+        if isinstance(base, (AbsTensor, AbsTuple)):
+            return self.call_op("getitem", [base, idx], {}, state)
+        try:
+            result = base[idx]
+        except Exception as exc:
+            raise UnsupportedError("下标运算暂不支持") from exc
+        return self._to_abs(result)
+
+    def eval_unary(self, node: ast.UnaryOp, state: _State) -> Any:
+        value = self.eval_expr(node.operand, state)
+        if isinstance(node.op, ast.Not):
+            if isinstance(value, bool):
+                return not value
+            if isinstance(value, AbsBool) and value.constraint is not None:
+                return AbsBool(_negate(value.constraint))
+            raise UnsupportedError("not 作用在非布尔值上")
+        if isinstance(node.op, ast.USub):
+            if isinstance(value, AbsTensor):
+                return self.call_op("neg", [value], {}, state)
+            if isinstance(value, (int, float)):
+                return -value
+            dim = self._as_dim(value)
+            if dim is not None:
+                if isinstance(dim, Poly):
+                    return AbsInt(-dim)
+                return AbsInt(TOP)
+            raise UnsupportedError("一元负号不支持")
+        if isinstance(node.op, ast.UAdd):
+            return value
+        raise UnsupportedError("不支持的一元运算")
+
+    def eval_binop_values(self, op: ast.operator, left: Any, right: Any, state: _State) -> Any:
+        if isinstance(left, AbsTensor) or isinstance(right, AbsTensor):
+            mapping: dict[type[ast.operator], str] = {
+                ast.Add: "add",
+                ast.Sub: "sub",
+                ast.Mult: "mul",
+                ast.Div: "div",
+                ast.MatMult: "matmul",
+                ast.Pow: "pow",
+            }
+            name = mapping.get(type(op))
+            if name is None:
+                raise UnsupportedError("不支持的张量运算")
+            return self.call_op(name, [left, right], {}, state)
+
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+            if isinstance(op, ast.Add):
+                return left + right
+            if isinstance(op, ast.Sub):
+                return left - right
+            if isinstance(op, ast.Mult):
+                return left * right
+            if isinstance(op, ast.Div):
+                return left / right
+            if isinstance(op, ast.FloorDiv):
+                return left // right
+            if isinstance(op, ast.Mod):
+                return left % right
+            if isinstance(op, ast.Pow):
+                return left**right
+
+        a = self._as_dim(left)
+        b = self._as_dim(right)
+        if a is None or b is None:
+            raise UnsupportedError("不支持的二元运算")
+        if isinstance(op, ast.Add):
+            return AbsInt(dim_add(a, b))
+        if isinstance(op, ast.Sub):
+            if isinstance(a, Poly) and isinstance(b, Poly):
+                result = a - b
+                return AbsInt(result)
+            return AbsInt(TOP)
+        if isinstance(op, ast.Mult):
+            return AbsInt(dim_mul(a, b))
+        if isinstance(op, ast.FloorDiv):
+            ai = self._int_value(a)
+            bi = self._int_value(b)
+            if ai is not None and bi is not None and bi != 0:
+                return AbsInt(Poly.const(self.nvars, ai // bi))
+            return AbsInt(TOP)
+        if isinstance(op, ast.Mod):
+            ai = self._int_value(a)
+            bi = self._int_value(b)
+            if ai is not None and bi is not None and bi != 0:
+                return AbsInt(Poly.const(self.nvars, ai % bi))
+            return AbsInt(TOP)
+        if isinstance(op, ast.Pow):
+            ai = self._int_value(a)
+            bi = self._int_value(b)
+            if ai is not None and bi is not None:
+                return AbsInt(Poly.const(self.nvars, ai**bi))
+            return AbsInt(TOP)
+        if isinstance(op, ast.Div):
+            return AbsInt(TOP)
+        raise UnsupportedError("不支持的维度运算")
+
+    def eval_boolop(self, node: ast.BoolOp, state: _State) -> Any:
+        is_and = isinstance(node.op, ast.And)
+        constraints: list[Any] = []
+        for value_node in node.values:
+            value = self.eval_expr(value_node, state)
+            if isinstance(value, bool):
+                if is_and and not value:
+                    return False
+                if not is_and and value:
+                    return True
+                continue
+            if isinstance(value, AbsBool) and value.constraint is not None:
+                constraints.append(value.constraint)
+                continue
+            raise UnsupportedError("布尔运算的操作数不是形状约束")
+        if constraints:
+            c = _and_list(constraints) if is_and else _or_list(constraints)
+            if c is None:
+                raise UnsupportedError("空布尔表达式")
+            return AbsBool(c)
+        return bool(is_and)
+
+    def eval_compare(self, node: ast.Compare, state: _State) -> Any:
+        left = self.eval_expr(node.left, state)
+        results: list[Any] = []
+        prev = left
+        for op, comp in zip(node.ops, node.comparators, strict=True):
+            right = self.eval_expr(comp, state)
+            results.append(self.compare_pair(op, prev, right, state))
+            prev = right
+        if all(isinstance(r, bool) for r in results):
+            return all(results)
+        if all(
+            isinstance(r, bool) or (isinstance(r, AbsBool) and r.constraint is not None)
+            for r in results
+        ):
+            cs = [r for r in results if isinstance(r, bool)]
+            if any(r is False for r in cs):
+                return False
+            cps = [r.constraint for r in results if isinstance(r, AbsBool)]
+            c = _and_list(cps)
+            return AbsBool(c) if c is not None else True
+        if len(results) == 1:
+            return results[0]
+        raise UnsupportedError("链式比较暂不支持")
+
+    def compare_pair(self, op: ast.cmpop, left: Any, right: Any, state: _State) -> Any:
+        if isinstance(op, (ast.Is, ast.IsNot)):
+            is_none_check = left is None or right is None
+            is_tensor_check = isinstance(
+                left, (AbsTensor, AbsInt, AbsBool, AbsTuple)
+            ) or isinstance(right, (AbsTensor, AbsInt, AbsBool, AbsTuple))
+            if is_none_check or is_tensor_check:
+                res = left is right
+                if isinstance(left, (AbsTensor, AbsInt, AbsBool, AbsTuple)) and right is None:
+                    res = False
+                if isinstance(right, (AbsTensor, AbsInt, AbsBool, AbsTuple)) and left is None:
+                    res = False
+                return res if isinstance(op, ast.Is) else not res
+            return (left is right) if isinstance(op, ast.Is) else (left is not right)
+
+        if isinstance(left, AbsTensor) or isinstance(right, AbsTensor):
+            mapping: dict[type[ast.cmpop], str] = {
+                ast.Eq: "eq",
+                ast.NotEq: "ne",
+                ast.Lt: "lt",
+                ast.LtE: "le",
+                ast.Gt: "gt",
+                ast.GtE: "ge",
+            }
+            name = mapping.get(type(op))
+            if name is None:
+                raise UnsupportedError("不支持的张量比较")
+            return self.call_op(name, [left, right], {}, state)
+
+        a = self._as_dim(left)
+        b = self._as_dim(right)
+        if a is None or b is None:
+            if isinstance(op, ast.Eq):
+                return left == right
+            if isinstance(op, ast.NotEq):
+                return left != right
+            if isinstance(op, ast.Lt):
+                return left < right
+            if isinstance(op, ast.LtE):
+                return left <= right
+            if isinstance(op, ast.Gt):
+                return left > right
+            if isinstance(op, ast.GtE):
+                return left >= right
+            raise UnsupportedError("不支持的比较")
+
+        ai = self._int_value(a)
+        bi = self._int_value(b)
+        if ai is not None and bi is not None:
+            return {
+                ast.Eq: ai == bi,
+                ast.NotEq: ai != bi,
+                ast.Lt: ai < bi,
+                ast.LtE: ai <= bi,
+                ast.Gt: ai > bi,
+                ast.GtE: ai >= bi,
+            }[type(op)]
+
+        mapping = {
+            ast.Eq: "eq",
+            ast.NotEq: "ne",
+            ast.Lt: "lt",
+            ast.LtE: "le",
+            ast.Gt: "gt",
+            ast.GtE: "ge",
+        }
+        name = mapping.get(type(op))
+        if name is None:
+            raise UnsupportedError("不支持的维度比较")
+        return AbsBool((name, a, b))
+
+    def eval_call(self, node: ast.Call, state: _State) -> Any:
+        args: list[Any] = []
+        for a in node.args:
+            if isinstance(a, ast.Starred):
+                raise UnsupportedError("不支持 *args")
+            args.append(self.eval_expr(a, state))
+        kwargs: dict[str, Any] = {}
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise UnsupportedError("不支持 **kwargs")
+            kwargs[kw.arg] = self.eval_expr(kw.value, state)
+
+        func_node = node.func
+        if isinstance(func_node, ast.Attribute):
+            base = self.eval_expr(func_node.value, state)
+            return self.call_attr(base, func_node.attr, args, kwargs, state)
+        func = self.eval_expr(func_node, state)
+        return self.call_callable(func, args, kwargs, state)
+
+    def call_attr(
+        self, base: Any, attr: str, args: list[Any], kwargs: dict[str, Any], state: _State
+    ) -> Any:
+        if isinstance(base, nn.Module):
+            target = getattr(base, attr, None)
+            if isinstance(target, nn.Module):
+                return self.call_module(target, args, kwargs, state)
+            raise UnsupportedError(f"不支持的模块方法调用: {type(base).__name__}.{attr}")
+        if isinstance(base, AbsTensor):
+            return self.call_op(attr, [base, *args], kwargs, state)
+        if isinstance(base, (AbsTuple, AbsBool)):
+            raise UnsupportedError(f"不支持的调用: {attr}")
+        target = getattr(base, attr, None)
+        if callable(target):
+            name = getattr(target, "__name__", attr)
+            if name in TRANSFER or attr in TRANSFER or name in OP_ALIASES:
+                return self.call_op(attr, args, kwargs, state)
+            if attr in ("_assert",):
+                return self.call_op("_assert", args, kwargs, state)
+            return self.call_callable(target, args, kwargs, state)
+        raise UnsupportedError(f"不支持的属性调用: {attr}")
+
+    def call_callable(
+        self, func: Any, args: list[Any], kwargs: dict[str, Any], state: _State
+    ) -> Any:
+        if isinstance(func, nn.Module):
+            return self.call_module(func, args, kwargs, state)
+        name = getattr(func, "__name__", None)
+        if name == "range":
+            ints = [self._int_value(a) for a in args]
+            if any(i is None for i in ints):
+                raise UnsupportedError("动态循环暂不支持（range 参数是符号值）")
+            return range(*[i for i in ints if i is not None])
+        if name in ("enumerate", "zip"):
+            vals = [
+                list(a) if not isinstance(a, (AbsTensor, AbsInt, AbsBool, Poly)) else None
+                for a in args
+            ]
+            if any(v is None for v in vals):
+                raise UnsupportedError("动态循环暂不支持")
+            return getattr(builtins, name)(*vals)
+        if name == "len":
+            if not args:
+                raise UnsupportedError("len 缺少参数")
+            v = args[0]
+            if isinstance(v, AbsTensor):
+                return AbsInt(v.shape[0]) if v.rank else 0
+            if isinstance(v, AbsTuple):
+                return len(v.items)
+            return len(v)
+        if name == "print":
+            return None
+        if name == "getattr":
+            if len(args) < 2:
+                raise UnsupportedError("getattr 缺少参数")
+            return self.get_attr(args[0], args[1])
+        if name == "isinstance":
+            if len(args) < 2:
+                raise UnsupportedError("isinstance 缺少参数")
+            if isinstance(args[0], AbsTensor) and args[1] is torch.Tensor:
+                return True
+            return isinstance(args[0], args[1])
+        if name in ("int", "float", "bool", "tuple", "list", "str"):
+            if all(not isinstance(a, (AbsTensor, AbsInt, AbsBool, Poly)) for a in args):
+                return getattr(builtins, name)(*args)
+            if name == "int" and args:
+                iv = self._int_value(args[0])
+                return iv if iv is not None else args[0]
+            raise UnsupportedError(f"{name} 作用在符号值上")
+        if name in TRANSFER or name in OP_ALIASES:
+            return self.call_op(name, args, kwargs, state)
+        if name == "float32" or name == "float16":
+            return getattr(torch, name) if hasattr(torch, name) else None
+        if name in ("zeros", "ones", "randn", "empty", "full"):
+            return self.make_tensor(name, args, kwargs)
+        if name in ("zeros_like", "ones_like", "randn_like"):
+            if args and isinstance(args[0], AbsTensor):
+                return AbsTensor(args[0].shape, args[0].dtype, args[0].device)
+            return TOP
+        if callable(func):
+            raise UnsupportedError(f"不支持的函数调用: {name}")
+        raise UnsupportedError("调用的对象不可调用")
+
+    def make_tensor(self, name: str, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        dims: list[Dim] = []
+        if args and isinstance(args[0], (list, tuple)):
+            raw = list(args[0])
+        elif args:
+            raw = list(args)
+        else:
+            raw = list(kwargs.get("size", []))
+        for a in raw:
+            d = self._as_dim(a)
+            if d is None:
+                return TOP
+            dims.append(d)
+        return AbsTensor(tuple(dims))
+
+    def call_module(
+        self, module: nn.Module, args: list[Any], kwargs: dict[str, Any], state: _State
+    ) -> Any:
+        cls = type(module).__name__
+        op = MODULE_OPS.get(cls, cls)
+        return self.call_op(op, args, kwargs, state, module=module)
+
+    def call_op(
+        self,
+        op_name: str,
+        args: list[Any],
+        kwargs: dict[str, Any],
+        state: _State,
+        module: Any = None,
+    ) -> Any:
+        name = OP_ALIASES.get(op_name, op_name)
+        if name not in TRANSFER and name.endswith("_"):
+            base = OP_ALIASES.get(name[:-1], name[:-1])
+            if base in TRANSFER:
+                name = base
+        if name not in TRANSFER:
+            state.unknown.append(op_name)
+            return TOP
+
+        node = SimpleNamespace(
+            name=f"ast_{name}_{len(state.pre)}_{len(state.unknown)}",
+            target=name,
+            all_input_nodes=(),
+        )
+        ctx = _CallCtx(spec=self.spec, node=node, module=module)
+        fn = transfer_for(name)
+        ins = collect_tensors(args)
+        try:
+            outs = fn(ins, tuple(args), kwargs, ctx)
+        except NotImplementedError:
+            state.unknown.append(op_name)
+            return TOP
+
+        state.pre.extend(e.constraint for e in ctx.errors if e.constraint is not None)
+        state.pre.extend(ctx.assumptions)
+        hard = [e for e in ctx.errors if e.constraint is None]
+        if hard:
+            state.hard.extend(hard)
+            state.pre.append(("false",))
+        if not outs:
+            return TOP
+        return outs[0] if len(outs) == 1 else AbsTuple(tuple(outs))
+
+    # ---------- 收尾 ----------
+
+    def finish(self, states: list[_State]) -> Contract:
+        paths: list[PathContract] = []
+        clauses: list[Any] = []
+        hard_all: list[ShapeError] = []
+        satisfiable: bool | None
+        model: tuple[int, ...] | None
+        for s in states:
+            hard_all.extend(s.hard)
+            path_output = s.output if s.returned else None
+            sat_pc, _ = check_constraints(s.pc, self.nvars)
+            if sat_pc is False:
+                continue
+            sat_pre, _ = check_constraints([*s.pc, *s.pre], self.nvars)
+            pc_conj = _and_list(s.pc)
+            pre_conj = _and_list(s.pre)
+            if sat_pre is False:
+                clause = _negate(pc_conj) if pc_conj is not None else ("false",)
+                clauses.append(clause)
+            elif pre_conj is not None:
+                if pc_conj is None:
+                    clauses.append(pre_conj)
+                else:
+                    clauses.append(("or", _negate(pc_conj), pre_conj))
+            paths.append(
+                PathContract(condition=list(s.pc), preconditions=list(s.pre), output=path_output)
+            )
+
+        clauses = _dedupe(clauses)
+        if not paths:
+            clauses = [("false",)]
+            satisfiable, model = False, None
+        else:
+            satisfiable, model = check_constraints(clauses, self.nvars)
+
+        example: tuple[tuple[int, ...], ...] | None = None
+        if satisfiable and model is not None:
+            shapes: list[tuple[int, ...]] = []
+            ok = True
+            for t in self.spec.inputs:
+                dims: list[int] = []
+                for d in t.shape:
+                    if isinstance(d, Poly):
+                        dims.append(d.evaluate(model))
+                    else:
+                        ok = False
+                        break
+                if not ok:
+                    break
+                shapes.append(tuple(dims))
+            if ok:
+                example = tuple(shapes)
+
+        flat_pre: list[Any] = []
+        flat_output: AbsVal = TOP
+        if len(paths) == 1:
+            flat_output = paths[0].output
+            if not paths[0].condition:
+                flat_pre = paths[0].preconditions
+        else:
+            flat_output = TOP
+
+        return Contract(
+            var_names=self.spec.var_names,
+            inputs=self.spec.inputs,
+            output=flat_output,
+            preconditions=flat_pre,
+            hard_errors=hard_all,
+            satisfiable=satisfiable,
+            example_inputs=example,
+            input_names=self.input_names,
+            paths=paths,
+            clauses=clauses,
+        )
+
+
+def infer_contract_ast(model: nn.Module, spec: SymbolicSpec) -> Contract:
+    fdef, globals_ = _get_forward(model)
+    interp = _Interpreter(model, spec, globals_)
+    initial = _State(env={})
+    interp.bind_params(fdef, initial)
+    states = interp.exec_stmts(fdef.body, initial)
+    return interp.finish(states)

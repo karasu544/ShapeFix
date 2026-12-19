@@ -32,6 +32,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="输入形状，用符号名表示要推断的维度，例如 B,C,H,W",
     )
     contract.add_argument("--json", action="store_true", help="以 JSON 输出")
+    contract.add_argument(
+        "--frontend",
+        choices=["auto", "fx", "ast"],
+        default="auto",
+        help="前端：auto 自动选择，fx 仅直线图，ast 支持 if/for 等控制流",
+    )
 
     return parser
 
@@ -50,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "contract":
         from shapefix.contracts.infer import run_contract
 
-        return run_contract(args.target, args.input_shape, args.json)
+        return run_contract(args.target, args.input_shape, args.json, frontend=args.frontend)
     parser.error(f"unknown command: {args.command}")
     return 2
 

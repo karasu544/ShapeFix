@@ -75,6 +75,30 @@ example inputs: (1, 8)
 含义是该模块要求输入最后一维为 8，输出形状为 `(B, 4)`。`torch._assert` 中的形状条件也会
 进入前置条件；约束不可满足时状态为 `unsatisfiable`，返回退出码 1。支持 `--json`。
 
+对于含 `if` / `for` / `while` 的模型，自动切换到基于 Python AST 的路径敏感前端（也可用
+`--frontend ast` 强制）：按路径记录分支条件，每条路径输出 `pc => pre` 形式的契约子句。
+
+```powershell
+shapefix contract examples/control_flow.py:IfModel --input-shape B,S,H
+```
+
+```
+paths:
+  path 1:
+    condition: S > 64
+    preconditions: S*H == 64
+    output: (B, 64)
+  path 2:
+    condition: S <= 64
+    preconditions: (none)
+    output: (B, S*H)
+contract clauses:
+  S <= 64
+```
+
+含义：只有 `S <= 64` 的输入能安全通过；若 `S > 64`，`view(B, 64)` 还要求 `S*H == 64`，
+但这两个条件与 `H >= 1` 矛盾，所以该路径被排除。
+
 ## 里程碑
 
 | 周 | 目标 |

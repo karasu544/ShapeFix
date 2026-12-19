@@ -4,29 +4,16 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
 from typing import Any
 
 from torch.fx import GraphModule, Node
 
 from shapefix.analysis.engine import AnalyzeContext, analyze_graph
-from shapefix.analysis.errors import ShapeError
+from shapefix.contracts.types import Contract, PathContract
 from shapefix.domain.poly import Poly
 from shapefix.domain.value import TOP, AbsInt, AbsTensor, AbsTuple, AbsVal
 from shapefix.frontend.lift import SymbolicSpec
 from shapefix.solver.encode import check_constraints
-
-
-@dataclass
-class Contract:
-    var_names: tuple[str, ...]
-    inputs: tuple[AbsTensor, ...]
-    output: AbsVal
-    preconditions: list[tuple[Any, ...]] = field(default_factory=list)
-    hard_errors: list[ShapeError] = field(default_factory=list)
-    satisfiable: bool | None = None
-    example_inputs: tuple[tuple[int, ...], ...] | None = None
-    input_names: tuple[str, ...] = ()
 
 
 def _constraint_key(c: Any) -> Any:
@@ -101,15 +88,19 @@ def infer_contract(gm: GraphModule, spec: SymbolicSpec) -> Contract:
             example = tuple(shapes)
 
     input_names = tuple(n.name for n in gm.graph.nodes if n.op == "placeholder")
+    output = _output_value(gm, env)
+    path = PathContract(condition=[], preconditions=constraints, output=output)
     return Contract(
         var_names=spec.var_names,
         inputs=spec.inputs,
-        output=_output_value(gm, env),
+        output=output,
         preconditions=constraints,
         hard_errors=hard,
         satisfiable=satisfiable,
         example_inputs=example,
         input_names=input_names,
+        paths=[path],
+        clauses=constraints,
     )
 
 
@@ -183,6 +174,12 @@ def format_constraint(c: Any, names: tuple[str, ...]) -> str:
     kind = c[0]
     if kind == "false":
         return "False"
+    if kind == "and":
+        return "(" + " and ".join(format_constraint(x, names) for x in c[1:]) + ")"
+    if kind == "or":
+        return "(" + " or ".join(format_constraint(x, names) for x in c[1:]) + ")"
+    if kind == "not":
+        return f"not ({format_constraint(c[1], names)})"
     if kind == "eq":
         text = _simplify_eq(c[1], c[2], names)
         return text if text is not None else "True"
@@ -198,30 +195,64 @@ def format_constraint(c: Any, names: tuple[str, ...]) -> str:
     return repr(c)
 
 
-def format_contract(contract: Contract) -> str:
-    names = contract.var_names
-    input_names = contract.input_names or tuple(f"x{i}" for i in range(len(contract.inputs)))
-    lines: list[str] = []
-    lines.append("inputs:")
-    for name, t in zip(input_names, contract.inputs, strict=True):
-        lines.append(f"  {name}: {_fmt_val(t, names)}")
-
-    lines.append("preconditions:")
+def _format_pre_list(pre: list[Any], names: tuple[str, ...]) -> list[str]:
     seen: set[str] = set()
-    for c in contract.preconditions:
+    out: list[str] = []
+    for c in pre:
         text = format_constraint(c, names)
         if text == "True" or text in seen:
             continue
         seen.add(text)
-        lines.append(f"  {text}")
-    if not seen:
-        lines.append("  (none)")
+        out.append(text)
+    return out
 
-    lines.append(f"output: {_fmt_val(contract.output, names)}")
-    if contract.hard_errors:
-        lines.append("unconditional errors:")
-        for e in contract.hard_errors:
-            lines.append(f"  {e}")
+
+def format_contract(contract: Contract) -> str:
+    names = contract.var_names
+    input_names = contract.input_names or tuple(f"x{i}" for i in range(len(contract.inputs)))
+    lines: list[str] = ["inputs:"]
+    for name, t in zip(input_names, contract.inputs, strict=True):
+        lines.append(f"  {name}: {_fmt_val(t, names)}")
+
+    multi = bool(contract.paths) and (
+        len(contract.paths) > 1 or any(p.condition for p in contract.paths)
+    )
+    if multi:
+        lines.append("paths:")
+        for idx, p in enumerate(contract.paths, 1):
+            cond_texts = [format_constraint(c, names) for c in p.condition]
+            cond = " and ".join(cond_texts) if cond_texts else "(always)"
+            lines.append(f"  path {idx}:")
+            lines.append(f"    condition: {cond}")
+            pre_texts = _format_pre_list(p.preconditions, names)
+            if pre_texts:
+                lines.append("    preconditions:")
+                for text in pre_texts:
+                    lines.append(f"      {text}")
+            else:
+                lines.append("    preconditions: (none)")
+            lines.append(f"    output: {_fmt_val(p.output, names)}")
+        if contract.clauses:
+            lines.append("contract clauses:")
+            for text in _format_pre_list(contract.clauses, names):
+                lines.append(f"  {text}")
+        if contract.hard_errors:
+            lines.append("unconditional errors:")
+            for e in contract.hard_errors:
+                lines.append(f"  {e}")
+    else:
+        lines.append("preconditions:")
+        pre_texts = _format_pre_list(contract.preconditions, names)
+        if pre_texts:
+            for text in pre_texts:
+                lines.append(f"  {text}")
+        else:
+            lines.append("  (none)")
+        lines.append(f"output: {_fmt_val(contract.output, names)}")
+        if contract.hard_errors:
+            lines.append("unconditional errors:")
+            for e in contract.hard_errors:
+                lines.append(f"  {e}")
 
     if contract.satisfiable is False:
         status = "unsatisfiable"
@@ -251,10 +282,21 @@ def contract_to_json(contract: Contract) -> dict[str, Any]:
             [list(s) for s in contract.example_inputs] if contract.example_inputs else None
         ),
         "hard_errors": [str(e) for e in contract.hard_errors],
+        "paths": [
+            {
+                "condition": [format_constraint(c, names) for c in p.condition],
+                "preconditions": [format_constraint(c, names) for c in p.preconditions],
+                "output": _fmt_val(p.output, names),
+            }
+            for p in contract.paths
+        ],
+        "clauses": [format_constraint(c, names) for c in contract.clauses],
     }
 
 
-def run_contract(target: str, input_shapes: list[str], as_json: bool) -> int:
+def run_contract(
+    target: str, input_shapes: list[str], as_json: bool, frontend: str = "auto"
+) -> int:
     import json
 
     from rich.console import Console
@@ -274,9 +316,21 @@ def run_contract(target: str, input_shapes: list[str], as_json: bool) -> int:
         return 2
 
     example = make_example_inputs(input_shapes)
-    gm = trace_module(model, example)
     spec = build_spec(input_shapes, example)
-    contract = infer_contract(gm, spec)
+
+    use_ast = frontend == "ast"
+    if frontend == "auto":
+        from shapefix.frontend.ast_frontend import has_control_flow
+
+        use_ast = has_control_flow(model)
+
+    if use_ast:
+        from shapefix.frontend.ast_frontend import infer_contract_ast
+
+        contract = infer_contract_ast(model, spec)
+    else:
+        gm = trace_module(model, example)
+        contract = infer_contract(gm, spec)
 
     if as_json:
         console.print_json(json.dumps(contract_to_json(contract), ensure_ascii=False))
