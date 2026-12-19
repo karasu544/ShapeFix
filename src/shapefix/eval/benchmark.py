@@ -98,12 +98,84 @@ class _GuardModelB(nn.Module):
         return self.fc_small(x)
 
 
+class _BranchBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] > 8:
+            return self.fc(x)
+        return self.fc(x)
+
+
+class _BranchCustomModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.block = _BranchBlock()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
+class _InnerViewBlock(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.view(x.size(0), 64)
+
+
+class _InnerViewModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.block = _InnerViewBlock()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
+class _UnsqueezeModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc(x).unsqueeze(1)
+
+
+class _RNNModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rnn = nn.RNN(8, 4, batch_first=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.rnn(x)
+
+
 @dataclass(frozen=True)
 class BenchmarkCase:
     name: str
     kind: BugKind
     factory: Callable[[], nn.Module]
     tests: tuple[ShapeTest, ...]
+
+
+@dataclass(frozen=True)
+class BoundaryCase:
+    name: str
+    factory: Callable[[], nn.Module]
+    tests: tuple[ShapeTest, ...]
+    expected_statuses: tuple[str, ...]
+    description: str = ""
+
+
+@dataclass
+class BoundaryResult:
+    name: str
+    expected_statuses: tuple[str, ...]
+    status: str
+    handled: bool
+    candidate_count: int
+    description: str = ""
+    error: str | None = None
 
 
 @dataclass
@@ -120,6 +192,8 @@ class CaseResult:
     searched: int
     top1_edit: str = ""
     buggy_failures: list[str] = field(default_factory=list)
+    buggy_detected: bool = False
+    correct_false_positive: bool = False
     error: str | None = None
     repair_seconds: float = 0.0
     total_seconds: float = 0.0
@@ -209,6 +283,41 @@ def build_cases() -> list[BenchmarkCase]:
     ]
 
 
+def build_boundary_cases() -> list[BoundaryCase]:
+    """返回用于展示当前能力边界的用例。期望结果由 case 自身声明。"""
+    not_found = ("not_found",)
+    return [
+        BoundaryCase(
+            name="custom_branch",
+            factory=_BranchCustomModel,
+            tests=(ShapeTest(((2, 16),), (2, 4), name="target"),),
+            expected_statuses=not_found,
+            description="自定义模块内部控制流未展开",
+        ),
+        BoundaryCase(
+            name="inner_view",
+            factory=_InnerViewModel,
+            tests=(ShapeTest(((2, 8, 7),), (2, 56), name="target"),),
+            expected_statuses=not_found,
+            description="内联模块内部 view 不生成源码编辑",
+        ),
+        BoundaryCase(
+            name="missing_unsqueeze",
+            factory=_UnsqueezeModel,
+            tests=(ShapeTest(((2, 8),), (2, 4), name="target"),),
+            expected_statuses=not_found,
+            description="缺少 squeeze/unsqueeze 候选",
+        ),
+        BoundaryCase(
+            name="unsupported_rnn",
+            factory=_RNNModel,
+            tests=(ShapeTest(((2, 3, 8),), (2, 3, 4), name="target"),),
+            expected_statuses=not_found,
+            description="RNN 算子未建模",
+        ),
+    ]
+
+
 def _materialize(model: nn.Module, fdef: ast.FunctionDef, source_model: nn.Module) -> nn.Module:
     new_model = copy.deepcopy(model)
     module_node = ast.Module(body=[fdef], type_ignores=[])
@@ -233,6 +342,11 @@ def evaluate_case(case: BenchmarkCase, top_k: int = 3) -> CaseResult:
     started = time.perf_counter()
     correct = case.factory()
     correct_ok = all(run_shape_test(correct, test).ok for test in case.tests)
+    try:
+        correct_result = repair_model(correct, RepairSpec(tests=list(case.tests)))
+        correct_false_positive = any(not diag.passed for diag in correct_result.tests)
+    except Exception:  # noqa: BLE001 - 形状诊断异常视为检测失败
+        correct_false_positive = True
     buggy = inject(correct, case.kind)
     buggy_results = [run_shape_test(buggy, test) for test in case.tests]
     buggy_failures = [
@@ -256,11 +370,14 @@ def evaluate_case(case: BenchmarkCase, top_k: int = 3) -> CaseResult:
             eager_verified=0,
             searched=0,
             buggy_failures=buggy_failures,
+            buggy_detected=False,
+            correct_false_positive=correct_false_positive,
             error=f"{type(exc).__name__}: {exc}",
             repair_seconds=time.perf_counter() - repair_started,
             total_seconds=time.perf_counter() - started,
         )
     repair_seconds = time.perf_counter() - repair_started
+    buggy_detected = any(not diag.passed for diag in result.tests)
     candidate_checks: list[bool] = []
     for candidate in result.candidates:
         try:
@@ -282,6 +399,8 @@ def evaluate_case(case: BenchmarkCase, top_k: int = 3) -> CaseResult:
         searched=result.searches,
         top1_edit=result.candidates[0].describe() if result.candidates else "",
         buggy_failures=buggy_failures,
+        buggy_detected=buggy_detected,
+        correct_false_positive=correct_false_positive,
         repair_seconds=repair_seconds,
         total_seconds=time.perf_counter() - started,
     )
@@ -297,6 +416,10 @@ def summarize(results: list[CaseResult], top_k: int) -> dict[str, object]:
         "shape_repaired": sum(result.repair_status == "repaired" for result in results),
         "top1": sum(result.top1_eager for result in results),
         "topk": sum(result.topk_eager for result in results),
+        "buggy_detected": sum(result.buggy_detected for result in results),
+        "false_positives": sum(result.correct_false_positive for result in results),
+        "tpr": (sum(result.buggy_detected for result in results) / cases if cases else 0.0),
+        "fpr": (sum(result.correct_false_positive for result in results) / cases if cases else 0.0),
         "mean_candidates": (
             sum(result.candidate_count for result in results) / cases if cases else 0.0
         ),
@@ -317,12 +440,59 @@ def evaluate_benchmark(
     return results, summarize(results, top_k)
 
 
+def evaluate_boundary_case(case: BoundaryCase) -> BoundaryResult:
+    """运行一个边界用例，只记录结果是否符合预期状态，不做 eager 修复。"""
+    model = case.factory()
+    try:
+        result = repair_model(model, RepairSpec(tests=list(case.tests)))
+    except Exception as exc:  # noqa: BLE001 - 边界用例需要记录未捕获异常
+        return BoundaryResult(
+            name=case.name,
+            expected_statuses=case.expected_statuses,
+            status="error",
+            handled=False,
+            candidate_count=0,
+            description=case.description,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+    return BoundaryResult(
+        name=case.name,
+        expected_statuses=case.expected_statuses,
+        status=result.status,
+        handled=result.status in case.expected_statuses,
+        candidate_count=len(result.candidates),
+        description=case.description,
+    )
+
+
+def evaluate_boundary(
+    cases: list[BoundaryCase] | None = None,
+) -> tuple[list[BoundaryResult], dict[str, object]]:
+    selected = cases if cases is not None else build_boundary_cases()
+    results = [evaluate_boundary_case(case) for case in selected]
+    statuses: dict[str, int] = {}
+    for result in results:
+        statuses[result.status] = statuses.get(result.status, 0) + 1
+    summary: dict[str, object] = {
+        "cases": len(results),
+        "handled": sum(result.handled for result in results),
+        "statuses": statuses,
+    }
+    return results, summary
+
+
 def run_benchmark(*, as_json: bool = False, top_k: int = 3) -> int:
     results, summary = evaluate_benchmark(top_k=top_k)
+    boundary_results, boundary_summary = evaluate_boundary()
     if as_json:
         print(
             json.dumps(
-                {"summary": summary, "cases": [asdict(result) for result in results]},
+                {
+                    "summary": summary,
+                    "cases": [asdict(result) for result in results],
+                    "boundary_summary": boundary_summary,
+                    "boundary_cases": [asdict(result) for result in boundary_results],
+                },
                 ensure_ascii=False,
                 indent=2,
             )
@@ -354,7 +524,29 @@ def run_benchmark(*, as_json: bool = False, top_k: int = 3) -> int:
         f"cases: {summary['cases']}, correct models: {summary['correct_ok']}, "
         f"injected failures: {summary['buggy_fails']}, shape repaired: "
         f"{summary['shape_repaired']}, eager top1: {summary['top1']}, "
-        f"eager top{top_k}: {summary['topk']}, "
+        f"eager top{top_k}: {summary['topk']}, TPR: {summary['buggy_detected']}/"
+        f"{summary['cases']}, FPR: {summary['false_positives']}/{summary['cases']}, "
         f"mean repair time: {summary['mean_repair_seconds']:.3f}s"
+    )
+    boundary_table = Table(title="ShapeFix boundary suite")
+    boundary_table.add_column("case")
+    boundary_table.add_column("expected")
+    boundary_table.add_column("status")
+    boundary_table.add_column("handled")
+    boundary_table.add_column("cand", justify="right")
+    boundary_table.add_column("description")
+    for boundary in boundary_results:
+        boundary_table.add_row(
+            boundary.name,
+            "/".join(boundary.expected_statuses),
+            boundary.status,
+            "Y" if boundary.handled else "N",
+            str(boundary.candidate_count),
+            boundary.description,
+        )
+    console.print(boundary_table)
+    console.print(
+        f"boundary cases: {boundary_summary['cases']}, handled as expected: "
+        f"{boundary_summary['handled']}, breakdown: {boundary_summary['statuses']}"
     )
     return 0

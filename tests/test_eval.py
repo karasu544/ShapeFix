@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from shapefix.eval.benchmark import build_cases, evaluate_benchmark, evaluate_case
+from shapefix.eval.benchmark import (
+    build_boundary_cases,
+    build_cases,
+    evaluate_benchmark,
+    evaluate_boundary,
+    evaluate_case,
+)
 
 
 def test_benchmark_smoke() -> None:
@@ -10,6 +16,8 @@ def test_benchmark_smoke() -> None:
     result = evaluate_case(case)
     assert result.correct_ok
     assert result.buggy_fails
+    assert result.buggy_detected
+    assert not result.correct_false_positive
     assert result.repair_status == "repaired"
     assert result.top1_eager
 
@@ -22,3 +30,15 @@ def test_benchmark_all_cases() -> None:
     assert summary["shape_repaired"] == len(results)
     assert summary["top1"] == len(results)
     assert summary["topk"] == len(results)
+    assert summary["buggy_detected"] == len(results)
+    assert summary["false_positives"] == 0
+    assert summary["tpr"] == 1.0
+    assert summary["fpr"] == 0.0
+
+
+def test_boundary_cases() -> None:
+    assert len(build_boundary_cases()) == 4
+    results, summary = evaluate_boundary()
+    assert summary["cases"] == len(results)
+    assert summary["handled"] == len(results)
+    assert all(result.handled for result in results)

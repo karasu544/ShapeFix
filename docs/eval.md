@@ -54,24 +54,49 @@ shapefix eval --top-k 3
 cases: 10
 correct models pass: 10/10
 injected failures: 10/10
+buggy detection TPR: 10/10
+correct-model false positives FPR: 0/10
 shape-level repaired: 10/10
 eager top-1: 10/10
 eager top-3: 10/10
-mean repair time: 约 0.026s
+mean repair time: 约 0.02s
 ```
 
 当前每个 case：
 
 - 正确模型全部通过测试；
 - 注入后全部能触发失败；
+- `repair_model` 的形状诊断能检出全部注入错误，且在正确模型上不报错；
 - 修复器全部生成已通过形状分析的候选；
 - 前 1 个候选经真实 PyTorch 执行全部满足测试；
 - 因此 top-1 / top-3 在这个小基准上都是 10/10。
+
+## 边界用例
+
+`shapefix eval` 还会单独运行一组边界 case，记录当前能力边界之外的行为：
+
+| case | 预期状态 | 说明 |
+|---|---|---|
+| `custom_branch` | `not_found` | 自定义模块内部控制流未展开 |
+| `inner_view` | `not_found` | 内联模块内部 view 不生成源码编辑 |
+| `missing_unsqueeze` | `not_found` | 缺少 squeeze/unsqueeze 候选 |
+| `unsupported_rnn` | `not_found` | RNN 算子未建模 |
+
+当前结果：
+
+```
+boundary cases: 4
+handled as expected: 4
+breakdown: {'not_found': 4}
+```
+
+边界 case 不计入上面的 top-1/top-k 分母，用来单独展示工具的行为边界。
 
 ## 指标含义
 
 - **correct models pass**：确保 bench case 的正确模型本身有效；
 - **injected failures**：确保注入确实制造了失败；
+- **TPR / FPR**：注入模型被形状诊断检出的比例，以及正确模型被误报的比例；
 - **shape repaired**：`shapefix repair` 返回 `status=repaired`；
 - **eager verified**：候选 edit 应用到模型后，真实 PyTorch 执行满足所有测试；
 - **top-1 / top-k**：按候选排序取前 1 / 前 k 个，是否至少有一个真实执行通过。

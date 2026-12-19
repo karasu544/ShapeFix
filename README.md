@@ -233,10 +233,15 @@ shapefix eval --top-k 3
 cases: 10
 correct models pass: 10/10
 injected failures: 10/10
+buggy detection TPR: 10/10
+correct-model false positives FPR: 0/10
 shape-level repaired: 10/10
 eager top-1: 10/10
 eager top-3: 10/10
 ```
+
+此外 `shapefix eval` 还会单独运行 4 个边界 case，当前 4 个都按预期返回
+`not_found`，不计入主 top-k 分母。
 
 详细 case 和指标见 [docs/eval.md](docs/eval.md)。
 
