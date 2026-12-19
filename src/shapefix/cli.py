@@ -39,6 +39,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="前端：auto 自动选择，fx 仅直线图，ast 支持 if/for 等控制流",
     )
 
+    repair = sub.add_parser("repair", help="根据形状测试搜索修复")
+    repair.add_argument("target", help="文件:类名，例如 examples/mlp.py:MLP")
+    repair.add_argument(
+        "--target-shape",
+        action="append",
+        default=[],
+        help="目标输入的具体形状，可重复，例如 2,128,8",
+    )
+    repair.add_argument(
+        "--expected-output",
+        action="append",
+        default=[],
+        help="期望输出形状，与 --target-shape 按顺序对应（可省略）",
+    )
+    repair.add_argument("--max-edits", type=int, default=2, help="最多组合多少个编辑")
+    repair.add_argument("--json", action="store_true", help="以 JSON 输出")
+
     return parser
 
 
@@ -57,6 +74,16 @@ def main(argv: list[str] | None = None) -> int:
         from shapefix.contracts.infer import run_contract
 
         return run_contract(args.target, args.input_shape, args.json, frontend=args.frontend)
+    if args.command == "repair":
+        from shapefix.repair.synthesis import run_repair
+
+        return run_repair(
+            args.target,
+            args.target_shape,
+            args.expected_output,
+            args.json,
+            max_edits=args.max_edits,
+        )
     parser.error(f"unknown command: {args.command}")
     return 2
 

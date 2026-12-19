@@ -106,6 +106,7 @@ class _State:
     pre: list[Any] = field(default_factory=list)
     hard: list[ShapeError] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
+    records: list[CallRecord] = field(default_factory=list)
     returned: bool = False
     output: Any = None
     control: str | None = None
@@ -117,6 +118,7 @@ class _State:
             pre=list(self.pre),
             hard=list(self.hard),
             unknown=list(self.unknown),
+            records=list(self.records),
             returned=self.returned,
             output=self.output,
             control=self.control,
@@ -141,6 +143,22 @@ class _CallCtx:
 
     def emit(self, error: ShapeError) -> None:
         self.errors.append(error)
+
+
+@dataclass
+class CallRecord:
+    """一次算子调用的轨迹，用于修复阶段的失败定位。"""
+
+    op: str
+    module_path: str | None = None
+    module_type: str | None = None
+    input_shapes: tuple[tuple[Dim, ...], ...] = field(default_factory=tuple)
+    output_shape: tuple[Dim, ...] | None = None
+    errors: list[Any] = field(default_factory=list)
+    hard_errors: list[ShapeError] = field(default_factory=list)
+    unknown: bool = False
+    lineno: int | None = None
+    col_offset: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +211,8 @@ class _Interpreter:
         self.max_loop_iters = 1000
         self.max_while_iters = 1000
         self.input_names: tuple[str, ...] = ()
+        self.module_paths = {id(m): name for name, m in model.named_modules()}
+        self.current_site: ast.Call | None = None
 
     # ---------- 基础 ----------
 
@@ -789,11 +809,16 @@ class _Interpreter:
             kwargs[kw.arg] = self.eval_expr(kw.value, state)
 
         func_node = node.func
-        if isinstance(func_node, ast.Attribute):
-            base = self.eval_expr(func_node.value, state)
-            return self.call_attr(base, func_node.attr, args, kwargs, state)
-        func = self.eval_expr(func_node, state)
-        return self.call_callable(func, args, kwargs, state)
+        prev_site = self.current_site
+        self.current_site = node
+        try:
+            if isinstance(func_node, ast.Attribute):
+                base = self.eval_expr(func_node.value, state)
+                return self.call_attr(base, func_node.attr, args, kwargs, state)
+            func = self.eval_expr(func_node, state)
+            return self.call_callable(func, args, kwargs, state)
+        finally:
+            self.current_site = prev_site
 
     def call_attr(
         self, base: Any, attr: str, args: list[Any], kwargs: dict[str, Any], state: _State
@@ -913,8 +938,10 @@ class _Interpreter:
             base = OP_ALIASES.get(name[:-1], name[:-1])
             if base in TRANSFER:
                 name = base
+        ins = collect_tensors(args)
         if name not in TRANSFER:
             state.unknown.append(op_name)
+            self._record_call(state, name, module, ins, TOP, [], [], True)
             return TOP
 
         node = SimpleNamespace(
@@ -924,22 +951,54 @@ class _Interpreter:
         )
         ctx = _CallCtx(spec=self.spec, node=node, module=module)
         fn = transfer_for(name)
-        ins = collect_tensors(args)
         try:
             outs = fn(ins, tuple(args), kwargs, ctx)
         except NotImplementedError:
             state.unknown.append(op_name)
+            self._record_call(state, name, module, ins, TOP, [], [], True)
             return TOP
 
-        state.pre.extend(e.constraint for e in ctx.errors if e.constraint is not None)
-        state.pre.extend(ctx.assumptions)
+        errors = [e.constraint for e in ctx.errors if e.constraint is not None]
+        errors.extend(ctx.assumptions)
         hard = [e for e in ctx.errors if e.constraint is None]
+        state.pre.extend(errors)
         if hard:
             state.hard.extend(hard)
             state.pre.append(("false",))
         if not outs:
-            return TOP
-        return outs[0] if len(outs) == 1 else AbsTuple(tuple(outs))
+            value: Any = TOP
+        else:
+            value = outs[0] if len(outs) == 1 else AbsTuple(tuple(outs))
+        self._record_call(state, name, module, ins, value, errors, hard, False)
+        return value
+
+    def _record_call(
+        self,
+        state: _State,
+        op: str,
+        module: Any,
+        ins: list[Any],
+        value: Any,
+        errors: list[Any],
+        hard: list[ShapeError],
+        unknown: bool,
+    ) -> None:
+        site = self.current_site
+        module_path = self.module_paths.get(id(module)) if module is not None else None
+        state.records.append(
+            CallRecord(
+                op=op,
+                module_path=module_path,
+                module_type=type(module).__name__ if module is not None else None,
+                input_shapes=tuple(t.shape for t in ins if isinstance(t, AbsTensor)),
+                output_shape=value.shape if isinstance(value, AbsTensor) else None,
+                errors=list(errors),
+                hard_errors=list(hard),
+                unknown=unknown,
+                lineno=site.lineno if site is not None else None,
+                col_offset=site.col_offset if site is not None else None,
+            )
+        )
 
     # ---------- 收尾 ----------
 
@@ -1018,10 +1077,33 @@ class _Interpreter:
         )
 
 
-def infer_contract_ast(model: nn.Module, spec: SymbolicSpec) -> Contract:
-    fdef, globals_ = _get_forward(model)
+def get_forward_ast(model: nn.Module) -> tuple[ast.FunctionDef, dict[str, Any]]:
+    """返回 forward 的 AST 与全局命名空间（供修复阶段做源码变换）。"""
+    return _get_forward(model)
+
+
+def analyze_ast(
+    model: nn.Module,
+    spec: SymbolicSpec,
+    *,
+    fdef_override: ast.FunctionDef | None = None,
+) -> tuple[Contract, list[CallRecord]]:
+    """执行 AST 分析，同时返回算子调用轨迹。"""
+    original, globals_ = _get_forward(model)
+    fdef = fdef_override if fdef_override is not None else original
     interp = _Interpreter(model, spec, globals_)
-    initial = _State(env={})
+    initial = _State()
     interp.bind_params(fdef, initial)
     states = interp.exec_stmts(fdef.body, initial)
-    return interp.finish(states)
+    contract = interp.finish(states)
+    records = [record for state in states for record in state.records]
+    return contract, records
+
+
+def infer_contract_ast(
+    model: nn.Module,
+    spec: SymbolicSpec,
+    *,
+    fdef_override: ast.FunctionDef | None = None,
+) -> Contract:
+    return analyze_ast(model, spec, fdef_override=fdef_override)[0]

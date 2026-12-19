@@ -1,0 +1,503 @@
+"""基于形状测试的目标导向修复合成。"""
+
+from __future__ import annotations
+
+import ast
+import itertools
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from rich.console import Console
+from torch import nn
+
+from shapefix.contracts.types import Contract
+from shapefix.domain.poly import Poly
+from shapefix.domain.value import AbsTensor, AbsVal
+from shapefix.frontend.ast_frontend import (
+    CallRecord,
+    UnsupportedError,
+    analyze_ast,
+    get_forward_ast,
+)
+from shapefix.frontend.lift import SymbolicSpec, build_spec
+from shapefix.frontend.loader import load_model, make_example_inputs
+from shapefix.repair.edits import (
+    Edit,
+    ModuleEdit,
+    ViewEdit,
+    apply_edits,
+    edits_conflict,
+    find_call,
+)
+from shapefix.repair.rank import Candidate, rank_candidates
+from shapefix.repair.target import RepairSpec, ShapeTest, parse_shape
+
+
+@dataclass
+class TestDiagnosis:
+    test: ShapeTest
+    passed: bool
+    reasons: list[str] = field(default_factory=list)
+    output_shape: tuple[int, ...] | None = None
+    records: list[CallRecord] = field(default_factory=list)
+
+
+@dataclass
+class RepairResult:
+    status: str
+    tests: list[TestDiagnosis]
+    candidates: list[Candidate] = field(default_factory=list)
+    message: str = ""
+    searches: int = 0
+
+
+def _shape_tuple(shape: tuple[Any, ...] | None) -> tuple[int, ...] | None:
+    if shape is None:
+        return None
+    out: list[int] = []
+    for d in shape:
+        if isinstance(d, Poly) and d.is_const():
+            out.append(d.const_value())
+        else:
+            return None
+    return tuple(out)
+
+
+def _output_shape(value: AbsVal) -> tuple[int, ...] | None:
+    if isinstance(value, AbsTensor):
+        return _shape_tuple(value.shape)
+    return None
+
+
+def _build_specs(tests: list[ShapeTest]) -> list[SymbolicSpec]:
+    specs: list[SymbolicSpec] = []
+    for test in tests:
+        raw = [",".join(str(d) for d in test.input_shape)]
+        example = make_example_inputs(raw)
+        specs.append(build_spec(raw, example))
+    return specs
+
+
+def _check_test(
+    contract: Contract, records: list[CallRecord], expected: tuple[int, ...] | None
+) -> tuple[bool, list[str], tuple[int, ...] | None]:
+    reasons: list[str] = []
+    output = _output_shape(contract.output)
+    if contract.hard_errors or any(r.hard_errors for r in records):
+        reasons.append("存在结构/硬错误")
+    if any(r.unknown for r in records):
+        reasons.append("存在未建模算子")
+    if any(r.errors for r in records):
+        reasons.append("前置条件不成立")
+    if contract.satisfiable is False:
+        reasons.append("约束不可满足")
+    elif contract.satisfiable is None:
+        reasons.append("约束可满足性未知")
+    if any(p.condition for p in contract.paths) or len(contract.paths) > 1:
+        reasons.append("路径条件未确定")
+    if output is None:
+        reasons.append("输出形状未知")
+    elif expected is not None and output != expected:
+        reasons.append(f"输出形状 {output} != 期望 {expected}")
+    return not reasons, reasons, output
+
+
+def _diagnose(
+    model: nn.Module,
+    tests: list[ShapeTest],
+    specs: list[SymbolicSpec],
+    *,
+    fdef_override: ast.FunctionDef | None = None,
+) -> list[TestDiagnosis]:
+    diagnoses: list[TestDiagnosis] = []
+    for test, spec in zip(tests, specs, strict=True):
+        contract, records = analyze_ast(model, spec, fdef_override=fdef_override)
+        passed, reasons, output = _check_test(contract, records, test.expected_output)
+        diagnoses.append(
+            TestDiagnosis(
+                test=test,
+                passed=passed,
+                reasons=reasons,
+                output_shape=output,
+                records=records,
+            )
+        )
+    return diagnoses
+
+
+# ---------------------------------------------------------------------------
+# 候选生成
+# ---------------------------------------------------------------------------
+
+
+def _target_dim_nodes(call: ast.Call) -> list[tuple[ast.expr, tuple[int, ...]]]:
+    if not isinstance(call.func, ast.Attribute) or call.func.attr not in ("view", "reshape"):
+        return []
+    nodes = list(call.args)
+    if len(nodes) == 1 and isinstance(nodes[0], (ast.Tuple, ast.List)):
+        return [(el, (0, i)) for i, el in enumerate(nodes[0].elts)]
+    return [(node, (i,)) for i, node in enumerate(nodes)]
+
+
+def _view_candidates(
+    record: CallRecord, fdef: ast.FunctionDef, expected: tuple[int, ...] | None
+) -> list[ViewEdit]:
+    if record.lineno is None or record.col_offset is None:
+        return []
+    call = find_call(fdef, record.lineno, record.col_offset)
+    if call is None:
+        return []
+    if not isinstance(call.func, ast.Attribute) or call.func.attr not in ("view", "reshape"):
+        return []
+    # 避免把 torch.reshape(x, ...) 里第一个张量参数误当成目标维度
+    if isinstance(call.func.value, ast.Name) and call.func.value.id in (
+        "torch",
+        "F",
+        "functional",
+        "nn",
+    ):
+        return []
+    dims = _target_dim_nodes(call)
+    if not dims:
+        return []
+    edits: list[ViewEdit] = []
+    for j, (node, path) in enumerate(dims):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, int)
+            and not isinstance(node.value, bool)
+            and node.value > 0
+        ):
+            edits.append(
+                ViewEdit(
+                    lineno=record.lineno,
+                    col_offset=record.col_offset,
+                    kind="constant_minus_one",
+                    arg_path=path,
+                    new_value=-1,
+                    risk=2,
+                )
+            )
+            if expected is not None and len(expected) == len(dims):
+                new_value = expected[j]
+                if new_value > 0 and new_value != node.value:
+                    edits.append(
+                        ViewEdit(
+                            lineno=record.lineno,
+                            col_offset=record.col_offset,
+                            kind="constant_value",
+                            arg_path=path,
+                            new_value=new_value,
+                            risk=3,
+                        )
+                    )
+    skip_batch = (
+        len(dims) == 2
+        and _is_batch_dim(dims[0][0])
+        and isinstance(dims[1][0], ast.Constant)
+        and isinstance(dims[1][0].value, int)
+        and dims[1][0].value > 0
+    )
+    if not skip_batch:
+        edits.append(
+            ViewEdit(
+                lineno=record.lineno,
+                col_offset=record.col_offset,
+                kind="batch_minus_one",
+                risk=2,
+            )
+        )
+    return edits
+
+
+def _is_batch_dim(node: ast.expr) -> bool:
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "size"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == 0
+    ):
+        return True
+    return (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "shape"
+        and isinstance(node.slice, ast.Constant)
+        and node.slice.value == 0
+    )
+
+
+def _const_dim(d: Any) -> int | None:
+    if isinstance(d, Poly) and d.is_const():
+        return d.const_value()
+    return None
+
+
+def _producer(records: list[CallRecord], index: int, input_shape: Any) -> CallRecord | None:
+    target = records[index]
+    for prev in reversed(records[:index]):
+        if (
+            prev.output_shape == input_shape
+            and prev.module_path is not None
+            and prev.module_path != target.module_path
+            and prev.op in ("linear", "conv1d", "conv2d", "conv3d")
+        ):
+            return prev
+    return None
+
+
+def _generate_edits(
+    model: nn.Module,
+    fdef: ast.FunctionDef,
+    tests: list[ShapeTest],
+    diagnoses: list[TestDiagnosis],
+    max_candidates: int,
+) -> list[Edit]:
+    edits: set[Edit] = set()
+    for test, diag in zip(tests, diagnoses, strict=True):
+        if diag.passed:
+            continue
+        has_pre_failure = any(r.errors or r.hard_errors for r in diag.records)
+        for index, record in enumerate(diag.records):
+            if record.unknown:
+                continue
+            if record.op in ("view", "reshape"):
+                edits.update(_view_candidates(record, fdef, test.expected_output))
+            if record.module_path is None:
+                continue
+            try:
+                module = model.get_submodule(record.module_path)
+            except AttributeError:
+                continue
+
+            input_shape = record.input_shapes[0] if record.input_shapes else None
+            if isinstance(module, nn.Linear):
+                if record.errors or record.hard_errors:
+                    if input_shape:
+                        actual = _const_dim(input_shape[-1])
+                        if actual is not None and actual != module.in_features:
+                            edits.add(ModuleEdit("linear_in", record.module_path, actual))
+                    producer = _producer(diag.records, index, input_shape)
+                    if producer is not None and producer.module_path is not None:
+                        edits.add(
+                            ModuleEdit(
+                                "linear_out",
+                                producer.module_path,
+                                module.in_features,
+                            )
+                        )
+                elif not has_pre_failure and test.expected_output is not None:
+                    rec_out = _shape_tuple(record.output_shape)
+                    if (
+                        rec_out is not None
+                        and rec_out == diag.output_shape
+                        and len(test.expected_output) == len(rec_out)
+                    ):
+                        new_out = test.expected_output[-1]
+                        if new_out != module.out_features:
+                            edits.add(ModuleEdit("linear_out", record.module_path, new_out))
+            elif isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+                if record.errors or record.hard_errors:
+                    if input_shape is not None and len(input_shape) > 1:
+                        actual = _const_dim(input_shape[1])
+                        if actual is not None and actual != module.in_channels:
+                            edits.add(ModuleEdit("conv_in", record.module_path, actual))
+                    producer = _producer(diag.records, index, input_shape)
+                    if producer is not None and producer.module_path is not None:
+                        edits.add(
+                            ModuleEdit(
+                                "conv_out",
+                                producer.module_path,
+                                module.in_channels,
+                            )
+                        )
+                elif not has_pre_failure and test.expected_output is not None:
+                    rec_out = _shape_tuple(record.output_shape)
+                    if (
+                        rec_out is not None
+                        and rec_out == diag.output_shape
+                        and len(rec_out) > 1
+                        and len(test.expected_output) == len(rec_out)
+                    ):
+                        new_out = test.expected_output[1]
+                        if new_out != module.out_channels:
+                            edits.add(ModuleEdit("conv_out", record.module_path, new_out))
+
+    ordered = sorted(edits, key=lambda e: (e.risk, e.describe()))
+    return ordered[:max_candidates]
+
+
+# ---------------------------------------------------------------------------
+# 搜索与验证
+# ---------------------------------------------------------------------------
+
+
+def repair_model(model: nn.Module, spec: RepairSpec) -> RepairResult:
+    if not spec.tests:
+        raise ValueError("至少需要一个形状测试")
+    try:
+        base_fdef, _ = get_forward_ast(model)
+    except UnsupportedError as exc:
+        return RepairResult(status="unsupported", tests=[], message=str(exc))
+    specs = _build_specs(spec.tests)
+    base = _diagnose(model, spec.tests, specs)
+    if all(d.passed for d in base):
+        return RepairResult(status="already_satisfied", tests=base, message="所有目标测试已通过")
+
+    candidates = _generate_edits(model, base_fdef, spec.tests, base, spec.max_candidates)
+    if not candidates:
+        return RepairResult(
+            status="not_found",
+            tests=base,
+            message="没有生成任何候选修改",
+        )
+
+    verified: list[Candidate] = []
+    searches = 0
+    budget = 500
+    exhausted = False
+    for depth in range(1, spec.max_edits + 1):
+        depth_found: list[Candidate] = []
+        for combo in itertools.combinations(candidates, depth):
+            if edits_conflict(list(combo)):
+                continue
+            searches += 1
+            if searches > budget:
+                exhausted = True
+                break
+            new_model, new_fdef = apply_edits(model, base_fdef, list(combo))
+            diag = _diagnose(new_model, spec.tests, specs, fdef_override=new_fdef)
+            if all(d.passed for d in diag):
+                depth_found.append(
+                    Candidate(
+                        edits=list(combo),
+                        cost=depth,
+                        risk=sum(e.risk for e in combo),
+                        verified=True,
+                    )
+                )
+        if depth_found:
+            verified = rank_candidates(depth_found)
+            break
+        if exhausted:
+            break
+
+    if verified:
+        return RepairResult(
+            status="repaired",
+            tests=base,
+            candidates=verified,
+            message=f"找到 {len(verified)} 个已验证修复",
+            searches=searches,
+        )
+    return RepairResult(
+        status="not_found",
+        tests=base,
+        message=(
+            "搜索预算内未找到修复"
+            if exhausted
+            else f"在最多 {spec.max_edits} 个编辑内未找到已验证修复"
+        ),
+        searches=searches,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _result_to_json(result: RepairResult) -> dict[str, Any]:
+    return {
+        "status": result.status,
+        "message": result.message,
+        "searches": result.searches,
+        "tests": [
+            {
+                "name": d.test.name,
+                "input_shape": list(d.test.input_shape),
+                "expected_output": list(d.test.expected_output) if d.test.expected_output else None,
+                "passed": d.passed,
+                "reasons": d.reasons,
+                "output_shape": list(d.output_shape) if d.output_shape else None,
+            }
+            for d in result.tests
+        ],
+        "candidates": [
+            {
+                "edits": [e.describe() for e in c.edits],
+                "cost": c.cost,
+                "risk": c.risk,
+                "verified": c.verified,
+            }
+            for c in result.candidates
+        ],
+    }
+
+
+def run_repair(
+    target: str,
+    target_shapes: list[str],
+    expected_outputs: list[str],
+    as_json: bool,
+    max_edits: int = 2,
+) -> int:
+    console = Console()
+    if not target_shapes:
+        console.print("[red]至少需要一个 --target-shape[/red]")
+        return 2
+    if expected_outputs and len(expected_outputs) != len(target_shapes):
+        console.print("[red]--expected-output 的数量必须与 --target-shape 一致[/red]")
+        return 2
+    try:
+        tests = [
+            ShapeTest(
+                input_shape=parse_shape(raw),
+                expected_output=parse_shape(expected) if expected else None,
+                name=f"test{i}",
+            )
+            for i, (raw, expected) in enumerate(
+                zip(target_shapes, expected_outputs or [""] * len(target_shapes), strict=True),
+                1,
+            )
+        ]
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+    try:
+        model = load_model(target)
+    except Exception as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 2
+
+    try:
+        result = repair_model(model, RepairSpec(tests=tests, max_edits=max_edits))
+    except Exception as exc:
+        console.print(f"[red]修复失败: {exc}[/red]")
+        return 2
+
+    if as_json:
+        console.print_json(json.dumps(_result_to_json(result), ensure_ascii=False))
+    else:
+        console.print("target tests:")
+        for diagnosis in result.tests:
+            status = "PASS" if diagnosis.passed else "FAIL"
+            line = f"  {diagnosis.test.label()}  [{status}]"
+            if diagnosis.reasons:
+                line += "  " + "; ".join(diagnosis.reasons)
+            console.print(line)
+        console.print(f"status: {result.status}")
+        if result.message:
+            console.print(result.message)
+        if result.candidates:
+            console.print("candidates:")
+            for idx, candidate in enumerate(result.candidates, 1):
+                edits = "; ".join(e.describe() for e in candidate.edits)
+                console.print(f"  {idx}. {edits}  (cost={candidate.cost}, risk={candidate.risk})")
+        if result.searches:
+            console.print(f"searched candidates: {result.searches}")
+
+    return 0 if result.status in ("already_satisfied", "repaired") else 1

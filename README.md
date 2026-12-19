@@ -3,7 +3,8 @@
 > 基于抽象解释与搜索的 PyTorch 张量形状错误检测与修复
 
 ShapeFix 把 PyTorch 模型经 `torch.fx` 转为 SSA 形式的计算图，用多项式规范形表示符号维度，
-在图上做前向抽象解释；支持在 assume 模式下推断模块的形状契约，并保留形状错误检测能力。
+在图上做前向抽象解释；支持在 assume 模式下推断模块的形状契约，保留形状错误检测能力，
+并支持基于形状测试的目标导向修复合成。
 
 ## 环境
 
@@ -42,7 +43,7 @@ shapefix/
 │   │   └── ops/       # 按类别划分的算子规则
 │   ├── solver/        # Z3 编码与约束可满足性
 │   ├── contracts/     # 形状契约推断
-│   ├── repair/        # 目标形状推导、变换搜索、排序
+│   ├── repair/        # 修复规格、编辑、搜索与验证
 │   ├── eval/          # bug 注入、反例验证、基准
 │   ├── viz/           # 可视化
 │   └── cli.py
@@ -99,6 +100,52 @@ contract clauses:
 含义：只有 `S <= 64` 的输入能安全通过；若 `S > 64`，`view(B, 64)` 还要求 `S*H == 64`，
 但这两个条件与 `H >= 1` 矛盾，所以该路径被排除。
 
+## 修复合成
+
+`shapefix repair` 以一组**形状测试**为目标：每个测试给出具体输入形状和可选的期望输出。
+修复引擎从失败测试中提取调用轨迹，生成候选修改，应用后重新分析全部测试（包括原本通过的测试）
+验证候选是否成立。
+
+```powershell
+shapefix repair examples/mlp.py:MLP --target-shape 2,16 --expected-output 2,4
+```
+
+```
+target tests:
+  test1: (2, 16) -> (2, 4)  [FAIL]
+status: repaired
+candidates:
+  1. fc1.in_features -> 16  (cost=1, risk=4)
+```
+
+多测试和分支：
+
+```powershell
+shapefix repair examples/repair.py:TwoBranchView `
+  --target-shape 2,128,8 --expected-output 2,1024 `
+  --target-shape 2,4,8 --expected-output 2,32
+```
+
+```
+status: repaired
+candidates:
+  1. forward:3 view/reshape target constant -> -1;
+     forward:4 view/reshape target constant -> -1  (cost=2, risk=4)
+```
+
+当前候选类型：
+
+- `Linear` 的 `in_features/out_features`、`ConvNd` 的 `in_channels/out_channels`；
+- `view/reshape` 的目标常量替换为 `-1`、替换为期望输出维度、或改成 `(size(0), -1)`；
+- 组合编辑（默认最多 2 个编辑，迭代加深搜索）。
+
+验证方式：对每个候选重新走 AST 分析，展开分支和静态循环，检查所有目标测试；任何原本通过的
+测试被破坏、出现新错误或输出不符合期望，候选都会被拒绝。候选按编辑数和语义风险排序。
+支持 `--json`、`--max-edits`。
+
+详细介绍和限制见 [docs/repair.md](docs/repair.md)。当前只支持具体形状测试、`Linear/ConvNd`
+维度修改和 `view/reshape` 修改；符号目标、adapter 插入、改 `if` 条件、动态循环等尚未实现。
+
 ## 里程碑
 
 | 周 | 目标 |
@@ -106,7 +153,7 @@ contract clauses:
 | W1 | 多项式域 + fx 前端 + 5 个算子，跑通最小闭环 |
 | W2 | 40 个算子 + 错误检测 |
 | W3 | 形状契约推断（assume 模式 + Z3 化简） |
-| W4 | 修复合成 |
+| W4 | 修复合成（形状测试驱动） |
 | W5 | 评测、消融、真实案例 |
 | W6 | 报告与 demo |
 
@@ -115,6 +162,7 @@ contract clauses:
 1. **维度用多项式规范形表示**，结构相等即多项式相等，等式判断不依赖 Z3。
 2. **所有张量共享同一组形状变量**，保留跨张量的维度相关性。
 3. **Z3 只做兜底**：多项式相等先比规范形，冲突时才编码求解，并设超时。
-4. **反例必须经过真实 PyTorch 执行验证**，反例有效率是核心指标之一。
+4. **修复验证采用重新分析**：候选修改应用后重新推断契约；所有目标测试（包括原本通过的测试）
+   都必须通过，才会被认为是已验证候选。
 5. 修复输出是**候选**而非答案，按语义风险排序，评测用 top-k 命中率。
 6. **契约推断采用 assume 模式**：不报错，而是把每个前置条件记入约束存储，最后用 Z3 化简。

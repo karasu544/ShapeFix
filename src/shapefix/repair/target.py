@@ -1,19 +1,50 @@
-"""从错误的前置条件反解目标形状。
-
-示例
-----
-- matmul：``a[-1] == b[-2]``，已知 ``b`` 可推出 ``a`` 的目标最后一维；
-- cat：非拼接维需一致，可推出目标形状；
-- 秩不匹配：目标秩由算子语义决定。
-
-目标形状中的"可自由选择"的维度保留为符号，交给变换搜索。
-"""
+"""修复规格与形状测试。"""
 
 from __future__ import annotations
 
-from shapefix.analysis.errors import ShapeError
+from dataclasses import dataclass, field
 
 
-def infer_target(error: ShapeError, operands: list[object]) -> object:
-    """TODO(W4): 返回出错的输入应有的目标形状（可能含符号维）。"""
-    raise NotImplementedError("W4")
+@dataclass(frozen=True)
+class ShapeTest:
+    """一个具体形状测试：输入形状 + 可选的期望输出形状。"""
+
+    input_shape: tuple[int, ...]
+    expected_output: tuple[int, ...] | None = None
+    name: str = ""
+
+    def label(self) -> str:
+        src = "(" + ", ".join(str(d) for d in self.input_shape) + ")"
+        dst = (
+            "(" + ", ".join(str(d) for d in self.expected_output) + ")"
+            if self.expected_output is not None
+            else "?"
+        )
+        return f"{self.name or 'test'}: {src} -> {dst}"
+
+
+@dataclass
+class RepairSpec:
+    """修复任务的目标：一组形状测试与搜索预算。"""
+
+    tests: list[ShapeTest] = field(default_factory=list)
+    max_edits: int = 2
+    max_candidates: int = 200
+
+
+def parse_shape(raw: str) -> tuple[int, ...]:
+    """解析具体形状字符串，例如 ``2,128,8``。"""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError("空形状")
+    shape: list[int] = []
+    for part in parts:
+        try:
+            shape.append(int(part))
+        except ValueError as exc:
+            raise ValueError(f"修复目标必须是具体整数形状，收到 {raw!r}") from exc
+    return tuple(shape)
+
+
+def format_shape(shape: tuple[int, ...]) -> str:
+    return "(" + ", ".join(str(d) for d in shape) + ")"
