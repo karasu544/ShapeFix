@@ -17,7 +17,7 @@ from shapefix.domain.value import AbsTensor, AbsVal
 from shapefix.frontend.ast_frontend import (
     CallRecord,
     UnsupportedError,
-    analyze_ast,
+    analyze_paths,
     get_forward_ast,
 )
 from shapefix.frontend.lift import SymbolicSpec, build_spec
@@ -54,6 +54,7 @@ class TestDiagnosis:
     reasons: list[str] = field(default_factory=list)
     output_shape: tuple[int, ...] | None = None
     records: list[CallRecord] = field(default_factory=list)
+    output_deps: tuple[int, ...] = ()
 
 
 @dataclass
@@ -136,7 +137,9 @@ def _diagnose(
 ) -> list[TestDiagnosis]:
     diagnoses: list[TestDiagnosis] = []
     for test, spec in zip(tests, specs, strict=True):
-        contract, records = analyze_ast(model, spec, fdef_override=fdef_override)
+        contract, traces = analyze_paths(model, spec, fdef_override=fdef_override)
+        records = [record for trace in traces for record in trace.records]
+        output_deps = tuple(dict.fromkeys(dep for trace in traces for dep in trace.output_deps))
         passed, reasons, output = _check_test(contract, records, test.expected_output)
         diagnoses.append(
             TestDiagnosis(
@@ -145,6 +148,7 @@ def _diagnose(
                 reasons=reasons,
                 output_shape=output,
                 records=records,
+                output_deps=output_deps,
             )
         )
     return diagnoses
@@ -375,9 +379,14 @@ def _generate_edits(
         if diag.passed:
             continue
         bad_ids = {r.record_id for r in diag.records if r.errors or r.hard_errors}
-        has_pre_failure = bool(bad_ids)
-        if has_pre_failure:
-            slice_ = dynamic_backward_slice(diag.records, bad_ids)
+        output_mismatch = (
+            test.expected_output is not None and diag.output_shape != test.expected_output
+        )
+        start_ids = set(bad_ids)
+        if output_mismatch:
+            start_ids.update(diag.output_deps)
+        if start_ids:
+            slice_ = dynamic_backward_slice(diag.records, start_ids)
             allowed_ids = {r.record_id for r in slice_.records}
             control_origins = slice_.control_origins
         else:
@@ -454,7 +463,7 @@ def _generate_edits(
                         producer_edit = _producer_edit(model, producer, module)
                         if producer_edit is not None:
                             edits.add(producer_edit)
-                elif not has_pre_failure and test.expected_output is not None:
+                elif output_mismatch and test.expected_output is not None:
                     rec_out = _shape_tuple(record.output_shape)
                     if (
                         rec_out is not None
@@ -497,7 +506,7 @@ def _generate_edits(
                         producer_edit = _producer_edit(model, producer, module)
                         if producer_edit is not None:
                             edits.add(producer_edit)
-                elif not has_pre_failure and test.expected_output is not None:
+                elif output_mismatch and test.expected_output is not None:
                     rec_out = _shape_tuple(record.output_shape)
                     if (
                         rec_out is not None
@@ -549,7 +558,7 @@ def _generate_edits(
                             edits.add(producer_edit)
             elif (
                 isinstance(module, nn.Embedding)
-                and not has_pre_failure
+                and output_mismatch
                 and test.expected_output is not None
             ):
                 rec_out = _shape_tuple(record.output_shape)

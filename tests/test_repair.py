@@ -17,7 +17,7 @@ from examples.repair import (
     TwoInputModel,
 )
 
-from shapefix.frontend.ast_frontend import analyze_ast
+from shapefix.frontend.ast_frontend import analyze_ast, analyze_paths
 from shapefix.frontend.lift import build_spec
 from shapefix.frontend.loader import make_example_inputs
 from shapefix.repair.provenance import dynamic_backward_slice
@@ -184,3 +184,43 @@ def test_multi_input_shape_test() -> None:
     descriptions = {tuple(group) for group in _edit_texts(result)}
     assert ("fc.in_features -> 16",) in descriptions
     assert ("insert Linear(16, 8) adapter before fc",) in descriptions
+
+
+def test_condition_provenance_and_slice() -> None:
+    spec = build_spec(["2,128,8"], make_example_inputs(["2,128,8"]))
+    _, records = analyze_ast(IfModel(), spec)
+    view_records = [record for record in records if record.op == "view"]
+    assert view_records
+    origins = [
+        origin
+        for record in view_records
+        for origin in record.control_origins
+        if origin.kind == "if"
+    ]
+    assert any(origin.deps for origin in origins)
+    slice_ = dynamic_backward_slice(records, {view_records[0].record_id})
+    assert any(record.op == "getitem" for record in slice_.records)
+
+
+def test_loop_iteration_provenance() -> None:
+    spec = build_spec(["2,4,8"], make_example_inputs(["2,4,8"]))
+    _, records = analyze_ast(LoopView(), spec)
+    iterations = {
+        record.loop_stack[-1].iteration
+        for record in records
+        if record.op == "view" and record.loop_stack
+    }
+    assert {0, 1} <= iterations
+
+
+def test_output_provenance() -> None:
+    spec = build_spec(["2,8"], make_example_inputs(["2,8"]))
+    _, traces = analyze_paths(MLP(), spec)
+    assert traces
+    trace = traces[0]
+    output_deps = set(trace.output_deps)
+    final_linear = [record for record in trace.records if record.op == "linear"][-1]
+    assert final_linear.record_id in output_deps
+    slice_ = dynamic_backward_slice(trace.records, output_deps)
+    paths = {record.module_path for record in slice_.records if record.module_path is not None}
+    assert {"fc1", "fc2"} <= paths

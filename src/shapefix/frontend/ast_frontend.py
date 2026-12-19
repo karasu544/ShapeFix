@@ -76,6 +76,7 @@ class _State:
     unknown: list[str] = field(default_factory=list)
     records: list[CallRecord] = field(default_factory=list)
     control_origins: list[ControlOrigin] = field(default_factory=list)
+    loop_stack: list[LoopContext] = field(default_factory=list)
     returned: bool = False
     output: Any = None
     control: str | None = None
@@ -89,6 +90,7 @@ class _State:
             unknown=list(self.unknown),
             records=list(self.records),
             control_origins=list(self.control_origins),
+            loop_stack=list(self.loop_stack),
             returned=self.returned,
             output=self.output,
             control=self.control,
@@ -116,13 +118,24 @@ class _CallCtx:
 
 
 @dataclass(frozen=True)
+class LoopContext:
+    """动态循环上下文：哪次循环、第几次迭代。"""
+
+    kind: str
+    lineno: int
+    col_offset: int
+    iteration: int
+
+
+@dataclass(frozen=True)
 class ControlOrigin:
-    """动态控制依赖来源：一次 if 判定。"""
+    """动态控制依赖来源：一次 if / while 条件判定。"""
 
     kind: str
     lineno: int
     col_offset: int
     branch: str | None = None
+    deps: tuple[int, ...] = ()
 
 
 @dataclass
@@ -142,6 +155,7 @@ class CallRecord:
     record_id: int = 0
     data_deps: tuple[int, ...] = ()
     control_origins: tuple[ControlOrigin, ...] = ()
+    loop_stack: tuple[LoopContext, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -195,9 +209,10 @@ class _Interpreter:
         self.max_while_iters = 1000
         self.input_names: tuple[str, ...] = ()
         self.module_paths = {id(m): name for name, m in model.named_modules()}
-        self.current_site: ast.Call | None = None
+        self.current_site: ast.AST | None = None
         self._record_counter = 0
         self.value_origins: dict[int, int] = {}
+        self.expr_deps: dict[int, tuple[int, ...]] = {}
         self._origin_keepalive: list[Any] = []
 
     # ---------- 基础 ----------
@@ -213,13 +228,16 @@ class _Interpreter:
 
     def _collect_origins(self, value: Any) -> list[int]:
         out: list[int] = []
-        if isinstance(value, (AbsTensor, AbsInt, AbsBool)):
+        if isinstance(value, (AbsTensor, AbsInt, AbsBool, AbsTuple)):
             rid = self.value_origins.get(id(value))
             if rid is not None:
                 out.append(rid)
-        elif isinstance(value, AbsTuple):
-            for item in value.items:
-                out.extend(self._collect_origins(item))
+            deps = self.expr_deps.get(id(value))
+            if deps:
+                out.extend(deps)
+            if isinstance(value, AbsTuple):
+                for item in value.items:
+                    out.extend(self._collect_origins(item))
         elif isinstance(value, (list, tuple)):
             for item in value:
                 out.extend(self._collect_origins(item))
@@ -227,6 +245,18 @@ class _Interpreter:
             for item in value.values():
                 out.extend(self._collect_origins(item))
         return out
+
+    def _with_expr_deps(self, value: Any, *deps_values: Any) -> Any:
+        if not isinstance(value, (AbsTensor, AbsInt, AbsBool, AbsTuple)):
+            return value
+        deps: list[int] = []
+        for dep in deps_values:
+            deps.extend(self._collect_origins(dep))
+        if deps:
+            existing = self.expr_deps.get(id(value), ())
+            self.expr_deps[id(value)] = tuple(dict.fromkeys((*existing, *deps)))
+            self._origin_keepalive.append(value)
+        return value
 
     def _register_origins(self, value: Any, record_id: int) -> None:
         if isinstance(value, (AbsTensor, AbsInt, AbsBool)):
@@ -392,19 +422,83 @@ class _Interpreter:
             return
         raise UnsupportedError(f"不支持的赋值目标: {type(target).__name__}")
 
+    def _combine_compare_results(self, results: list[Any]) -> Any:
+        if all(isinstance(r, bool) for r in results):
+            return all(results)
+        if all(
+            isinstance(r, bool) or (isinstance(r, AbsBool) and r.constraint is not None)
+            for r in results
+        ):
+            cs = [r for r in results if isinstance(r, bool)]
+            if any(r is False for r in cs):
+                return False
+            cps = [r.constraint for r in results if isinstance(r, AbsBool)]
+            c = _and_list(cps)
+            return AbsBool(c) if c is not None else True
+        if len(results) == 1:
+            return results[0]
+        raise UnsupportedError("链式比较暂不支持")
+
+    def _eval_condition(self, node: ast.expr, state: _State) -> tuple[Any, tuple[int, ...]]:
+        if isinstance(node, ast.Compare):
+            left = self.eval_expr(node.left, state)
+            deps: list[int] = list(self._collect_origins(left))
+            results: list[Any] = []
+            prev = left
+            for op, comparator in zip(node.ops, node.comparators, strict=True):
+                right = self.eval_expr(comparator, state)
+                deps.extend(self._collect_origins(right))
+                results.append(self.compare_pair(op, prev, right, state))
+                prev = right
+            return self._combine_compare_results(results), tuple(dict.fromkeys(deps))
+        if isinstance(node, ast.BoolOp):
+            is_and = isinstance(node.op, ast.And)
+            constraints: list[Any] = []
+            deps_acc: list[int] = []
+            for value_node in node.values:
+                value, value_deps = self._eval_condition(value_node, state)
+                deps_acc.extend(value_deps)
+                if isinstance(value, bool):
+                    if is_and and not value:
+                        return False, tuple(dict.fromkeys(deps_acc))
+                    if not is_and and value:
+                        return True, tuple(dict.fromkeys(deps_acc))
+                    continue
+                if isinstance(value, AbsBool) and value.constraint is not None:
+                    constraints.append(value.constraint)
+                    continue
+                raise UnsupportedError("布尔运算的操作数不是形状约束")
+            if constraints:
+                c = _and_list(constraints) if is_and else _or_list(constraints)
+                if c is None:
+                    raise UnsupportedError("空布尔表达式")
+                return AbsBool(c), tuple(dict.fromkeys(deps_acc))
+            return bool(is_and), tuple(dict.fromkeys(deps_acc))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            value, not_deps = self._eval_condition(node.operand, state)
+            if isinstance(value, bool):
+                return not value, not_deps
+            if isinstance(value, AbsBool) and value.constraint is not None:
+                return AbsBool(_negate(value.constraint)), not_deps
+            raise UnsupportedError("not 作用在非布尔值上")
+        value = self.eval_expr(node, state)
+        return value, tuple(dict.fromkeys(self._collect_origins(value)))
+
     def exec_if(self, stmt: ast.If, state: _State) -> list[_State]:
-        test = self.eval_expr(stmt.test, state)
+        test, deps = self._eval_condition(stmt.test, state)
         if isinstance(test, AbsBool):
             c = test.constraint
             if c is None:
                 raise UnsupportedError("未知条件")
             true_s = state.clone()
             true_s.pc.append(c)
-            true_s.control_origins.append(ControlOrigin("if", stmt.lineno, stmt.col_offset, "then"))
+            true_s.control_origins.append(
+                ControlOrigin("if", stmt.lineno, stmt.col_offset, "then", deps)
+            )
             false_s = state.clone()
             false_s.pc.append(_negate(c))
             false_s.control_origins.append(
-                ControlOrigin("if", stmt.lineno, stmt.col_offset, "else")
+                ControlOrigin("if", stmt.lineno, stmt.col_offset, "else", deps)
             )
             out: list[_State] = []
             if self._feasible(true_s.pc):
@@ -420,6 +514,7 @@ class _Interpreter:
                     stmt.lineno,
                     stmt.col_offset,
                     "then" if bool(test) else "else",
+                    deps,
                 )
             )
             return self.exec_stmts(branch, state)
@@ -436,7 +531,7 @@ class _Interpreter:
 
         states = [state]
         done: list[_State] = []
-        for item in items:
+        for iteration, item in enumerate(items):
             next_states: list[_State] = []
             for s in states:
                 if s.returned:
@@ -450,8 +545,12 @@ class _Interpreter:
                     s.control = None
                 ns = s.clone()
                 self.bind_target(stmt.target, item, ns)
+                loop_context = LoopContext("for", stmt.lineno, stmt.col_offset, iteration)
+                ns.loop_stack.append(loop_context)
                 body_states = self.exec_stmts(stmt.body, ns)
                 for b in body_states:
+                    if b.loop_stack and b.loop_stack[-1] == loop_context:
+                        b.loop_stack.pop()
                     if b.control == "break":
                         b.control = None
                         done.append(b)
@@ -480,14 +579,23 @@ class _Interpreter:
                 if s.returned:
                     done.append(s)
                     continue
-                test = self.eval_expr(stmt.test, s)
+                test, deps = self._eval_condition(stmt.test, s)
                 if isinstance(test, AbsBool):
                     raise UnsupportedError("符号 while 循环暂不支持")
                 if not bool(test):
                     done.append(s)
                     continue
-                body_states = self.exec_stmts(stmt.body, s.clone())
+                body_s = s.clone()
+                loop_context = LoopContext("while", stmt.lineno, stmt.col_offset, iters - 1)
+                while_origin = ControlOrigin("while", stmt.lineno, stmt.col_offset, "true", deps)
+                body_s.loop_stack.append(loop_context)
+                body_s.control_origins.append(while_origin)
+                body_states = self.exec_stmts(stmt.body, body_s)
                 for b in body_states:
+                    if b.loop_stack and b.loop_stack[-1] == loop_context:
+                        b.loop_stack.pop()
+                    if while_origin in b.control_origins:
+                        b.control_origins.remove(while_origin)
                     if b.control == "break":
                         b.control = None
                         done.append(b)
@@ -561,17 +669,23 @@ class _Interpreter:
             return self._to_abs(value)
         if isinstance(base, AbsTensor):
             if attr == "shape":
-                return AbsTuple(tuple(AbsInt(d) for d in base.shape))
+                items = tuple(AbsInt(d) for d in base.shape)
+                for item in items:
+                    self._with_expr_deps(item, base)
+                return self._with_expr_deps(AbsTuple(items), base)
             if attr == "ndim":
-                return AbsInt(Poly.const(self.nvars, base.rank))
+                return self._with_expr_deps(AbsInt(Poly.const(self.nvars, base.rank)), base)
             if attr == "T":
-                return AbsTensor(tuple(reversed(base.shape)), base.dtype, base.device)
+                return self._with_expr_deps(
+                    AbsTensor(tuple(reversed(base.shape)), base.dtype, base.device),
+                    base,
+                )
             if attr == "mT":
                 if base.rank < 2:
                     return TOP
                 sh = list(base.shape)
                 sh[-1], sh[-2] = sh[-2], sh[-1]
-                return AbsTensor(tuple(sh), base.dtype, base.device)
+                return self._with_expr_deps(AbsTensor(tuple(sh), base.dtype, base.device), base)
             if attr in ("dtype", "device", "is_cuda"):
                 return getattr(base, attr)
             if attr == "real":
@@ -579,9 +693,9 @@ class _Interpreter:
             raise UnsupportedError(f"张量不支持属性 {attr}")
         if isinstance(base, AbsTuple):
             if attr == "values" and base.items:
-                return base.items[0]
+                return self._with_expr_deps(base.items[0], base)
             if attr == "indices" and len(base.items) > 1:
-                return base.items[1]
+                return self._with_expr_deps(base.items[1], base)
             raise UnsupportedError(f"元组不支持属性 {attr}")
         if isinstance(base, AbsInt):
             if attr == "item":
@@ -609,7 +723,12 @@ class _Interpreter:
         base = self.eval_expr(node.value, state)
         idx = self.eval_expr(node.slice, state)
         if isinstance(base, (AbsTensor, AbsTuple)):
-            return self.call_op("getitem", [base, idx], {}, state)
+            previous = self.current_site
+            self.current_site = node
+            try:
+                return self.call_op("getitem", [base, idx], {}, state)
+            finally:
+                self.current_site = previous
         try:
             result = base[idx]
         except Exception as exc:
@@ -622,7 +741,7 @@ class _Interpreter:
             if isinstance(value, bool):
                 return not value
             if isinstance(value, AbsBool) and value.constraint is not None:
-                return AbsBool(_negate(value.constraint))
+                return self._with_expr_deps(AbsBool(_negate(value.constraint)), value)
             raise UnsupportedError("not 作用在非布尔值上")
         if isinstance(node.op, ast.USub):
             if isinstance(value, AbsTensor):
@@ -632,8 +751,8 @@ class _Interpreter:
             dim = self._as_dim(value)
             if dim is not None:
                 if isinstance(dim, Poly):
-                    return AbsInt(-dim)
-                return AbsInt(TOP)
+                    return self._with_expr_deps(AbsInt(-dim), value)
+                return self._with_expr_deps(AbsInt(TOP), value)
             raise UnsupportedError("一元负号不支持")
         if isinstance(node.op, ast.UAdd):
             return value
@@ -675,34 +794,34 @@ class _Interpreter:
         if a is None or b is None:
             raise UnsupportedError("不支持的二元运算")
         if isinstance(op, ast.Add):
-            return AbsInt(dim_add(a, b))
+            return self._with_expr_deps(AbsInt(dim_add(a, b)), left, right)
         if isinstance(op, ast.Sub):
             if isinstance(a, Poly) and isinstance(b, Poly):
                 result = a - b
-                return AbsInt(result)
-            return AbsInt(TOP)
+                return self._with_expr_deps(AbsInt(result), left, right)
+            return self._with_expr_deps(AbsInt(TOP), left, right)
         if isinstance(op, ast.Mult):
-            return AbsInt(dim_mul(a, b))
+            return self._with_expr_deps(AbsInt(dim_mul(a, b)), left, right)
         if isinstance(op, ast.FloorDiv):
             ai = self._int_value(a)
             bi = self._int_value(b)
             if ai is not None and bi is not None and bi != 0:
-                return AbsInt(Poly.const(self.nvars, ai // bi))
-            return AbsInt(TOP)
+                return self._with_expr_deps(AbsInt(Poly.const(self.nvars, ai // bi)), left, right)
+            return self._with_expr_deps(AbsInt(TOP), left, right)
         if isinstance(op, ast.Mod):
             ai = self._int_value(a)
             bi = self._int_value(b)
             if ai is not None and bi is not None and bi != 0:
-                return AbsInt(Poly.const(self.nvars, ai % bi))
-            return AbsInt(TOP)
+                return self._with_expr_deps(AbsInt(Poly.const(self.nvars, ai % bi)), left, right)
+            return self._with_expr_deps(AbsInt(TOP), left, right)
         if isinstance(op, ast.Pow):
             ai = self._int_value(a)
             bi = self._int_value(b)
             if ai is not None and bi is not None:
-                return AbsInt(Poly.const(self.nvars, ai**bi))
-            return AbsInt(TOP)
+                return self._with_expr_deps(AbsInt(Poly.const(self.nvars, ai**bi)), left, right)
+            return self._with_expr_deps(AbsInt(TOP), left, right)
         if isinstance(op, ast.Div):
-            return AbsInt(TOP)
+            return self._with_expr_deps(AbsInt(TOP), left, right)
         raise UnsupportedError("不支持的维度运算")
 
     def eval_boolop(self, node: ast.BoolOp, state: _State) -> Any:
@@ -820,7 +939,7 @@ class _Interpreter:
         name = mapping.get(type(op))
         if name is None:
             raise UnsupportedError("不支持的维度比较")
-        return AbsBool((name, a, b))
+        return self._with_expr_deps(AbsBool((name, a, b)), left, right)
 
     def eval_call(self, node: ast.Call, state: _State) -> Any:
         args: list[Any] = []
@@ -1025,11 +1144,12 @@ class _Interpreter:
                 errors=list(errors),
                 hard_errors=list(hard),
                 unknown=unknown,
-                lineno=site.lineno if site is not None else None,
-                col_offset=site.col_offset if site is not None else None,
+                lineno=getattr(site, "lineno", None),
+                col_offset=getattr(site, "col_offset", None),
                 record_id=record_id,
                 data_deps=deps,
                 control_origins=tuple(state.control_origins),
+                loop_stack=tuple(state.loop_stack),
             )
         )
         self._register_origins(value, record_id)
@@ -1122,6 +1242,7 @@ class PathTrace:
 
     contract: PathContract
     records: list[CallRecord]
+    output_deps: tuple[int, ...] = ()
 
 
 def analyze_paths(
@@ -1151,6 +1272,11 @@ def analyze_paths(
                     output=state.output if state.returned else None,
                 ),
                 records=list(state.records),
+                output_deps=(
+                    tuple(dict.fromkeys(interp._collect_origins(state.output)))
+                    if state.returned and state.output is not None
+                    else ()
+                ),
             )
         )
     return contract, traces

@@ -73,6 +73,7 @@ class SymbolicPathDiagnosis:
     output_mismatch: bool = False
     reasons: list[str] = field(default_factory=list)
     expected_options: list[tuple[Poly, ...]] = field(default_factory=list)
+    output_deps: tuple[int, ...] = ()
 
 
 @dataclass
@@ -223,6 +224,7 @@ def _analyze_symbolic(
                 output_mismatch=output_mismatch,
                 reasons=reasons,
                 expected_options=expected_options,
+                output_deps=trace.output_deps,
             )
         )
 
@@ -336,8 +338,11 @@ def _generate_symbolic_edits(
             continue
         records = path.trace.records
         bad_ids = path.bad_record_ids
-        if bad_ids and not path.output_mismatch:
-            slice_ = dynamic_backward_slice(records, bad_ids)
+        start_ids = set(bad_ids)
+        if path.output_mismatch:
+            start_ids.update(path.output_deps)
+        if start_ids:
+            slice_ = dynamic_backward_slice(records, start_ids)
             allowed_ids = {record.record_id for record in slice_.records}
             controls = slice_.control_origins
         else:
