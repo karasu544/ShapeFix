@@ -25,7 +25,6 @@ from shapefix.repair.target import (
     SymbolicTarget,
     parse_shape,
 )
-from shapefix.repair.transform import Transform, search_transforms
 
 __all__ = [
     "AdapterEdit",
@@ -41,7 +40,6 @@ __all__ = [
     "SymbolicDiagnosis",
     "SymbolicTarget",
     "TestDiagnosis",
-    "Transform",
     "ViewEdit",
     "apply_edits",
     "edits_conflict",
@@ -49,5 +47,4 @@ __all__ = [
     "rank_candidates",
     "repair_model",
     "run_repair",
-    "search_transforms",
 ]

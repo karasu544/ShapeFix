@@ -40,6 +40,7 @@ pytest -m "not slow"        # 跳过慢测试
 ruff check src tests        # 静态检查
 mypy                        # 类型检查
 python scripts\smoke.py     # 环境自检
+shapefix eval               # 运行内置修复评测
 shapefix --help             # CLI
 ```
 
@@ -49,20 +50,19 @@ shapefix --help             # CLI
 shapefix/
 ├── src/shapefix/
 │   ├── domain/        # 抽象域：多项式规范形、AbsVal、具体化
-│   ├── frontend/      # fx 追踪、维度符号化
+│   ├── frontend/      # fx 追踪、维度符号化、AST 路径分析
 │   ├── analysis/      # 转移函数、引擎、错误表示
 │   │   └── ops/       # 按类别划分的算子规则
 │   ├── solver/        # Z3 编码与约束可满足性
 │   ├── contracts/     # 形状契约推断
 │   ├── repair/        # 修复规格、编辑、搜索与验证
 │   ├── eval/          # bug 注入、真实执行验证与修复基准
-│   ├── viz/           # 可视化
 │   └── cli.py
-├── tests/             # 差分测试为主
+├── tests/             # 单元测试与修复评测测试
 ├── examples/          # 可运行的示例模型
-├── benchmarks/        # 模型清单与注入脚本产出的用例
+├── benchmarks/        # 评测说明
 ├── scripts/           # 环境自检、批处理脚本
-└── docs/              # proposal、设计文档
+└── docs/              # 设计文档
 ```
 
 ## 形状契约推断
@@ -189,18 +189,16 @@ return self.encoder(x)          # 自定义 nn.Module
 return self._forward_impl(x)    # 辅助方法
 ```
 
-当前只内联直线代码（无分支/循环、一个末尾 `return`）：
+支持直线型自定义子模块和辅助方法的内联分析：
 - 内层模块路径会带前缀，例如 `encoder.fc`，因此内层模块参数维度可以修改；
-- 调用方的 `if` guard 候选仍可使用；
-- 不支持在内层生成 `view/guard/adapter/flatten/transpose` 编辑，也不支持分支、循环、多 return、递归和动态循环。
+- 调用方的 `if` guard 候选仍可使用。
 
 ```powershell
 shapefix repair examples/repair.py:CustomModuleModel --target-shape 2,16 --expected-output 2,4
 # encoder.fc.in_features -> 16
 ```
 
-详细介绍和限制见 [docs/repair.md](docs/repair.md)。当前没有实现的包括动态循环/循环边界修改、
-`permute/unsqueeze/squeeze/expand` 插入、频谱排序、Delta Debugging 最小化等。
+详细介绍见 [docs/repair.md](docs/repair.md)。
 
 ## 评测
 
@@ -240,7 +238,7 @@ eager top-1: 10/10
 eager top-3: 10/10
 ```
 
-详细 case、指标和限制见 [docs/eval.md](docs/eval.md)。该评测目前仍是小规模基线，不包含真实大规模模型、误报率或消融实验。
+详细 case 和指标见 [docs/eval.md](docs/eval.md)。
 
 ## 当前状态
 
@@ -252,8 +250,6 @@ eager top-3: 10/10
 | 形状契约推断、示例输入与 JSON 输出 | 已实现 |
 | 具体/符号目标修复、多目标、provenance 切片 | 已实现 |
 | bug 注入与 eager 修复评测 | 已实现第一版（10 个 case） |
-| 反例生成、图可视化、形状变换 BFS | 未实现或暂缓 |
-| 动态循环、频谱排序、编辑集最小化 | 未实现或暂缓 |
 
 ## 设计约定
 

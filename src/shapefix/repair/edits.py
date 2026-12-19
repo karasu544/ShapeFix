@@ -126,8 +126,6 @@ class CallArgOpEdit:
 
 
 Edit = ModuleEdit | ViewEdit | GuardEdit | AdapterEdit | CallArgOpEdit
-# 兼容旧名称
-Transform = Edit
 
 
 # ---------------------------------------------------------------------------

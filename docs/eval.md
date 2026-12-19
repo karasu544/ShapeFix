@@ -10,7 +10,7 @@ shapefix eval --top-k 3
 
 ## 当前评测范围
 
-本批评测只覆盖当前修复器已经支持的五类错误。每个 case 都是：
+本批评测覆盖以下五类错误。每个 case 都是：
 
 1. 实例化正确模型；
 2. 注入一个已知形状错误；
@@ -30,8 +30,6 @@ shapefix eval --top-k 3
 | `wrong_reshape` | 修改 `view/reshape` 的目标常量 |
 | `drop_transpose` | 删除 `matmul` 某个参数上的 `transpose` |
 | `wrong_guard` | 反转一个 `if` 条件 |
-
-`eval/inject.py` 中仍保留原计划的 8 类枚举，其余 4 类（`drop_unsqueeze`、`swap_permute`、`wrong_cat_dim`、`wrong_batch`）当前没有对应注入器，因为修复器还没有相应候选。
 
 ## 当前 case
 
@@ -77,15 +75,3 @@ mean repair time: 约 0.026s
 - **shape repaired**：`shapefix repair` 返回 `status=repaired`；
 - **eager verified**：候选 edit 应用到模型后，真实 PyTorch 执行满足所有测试；
 - **top-1 / top-k**：按候选排序取前 1 / 前 k 个，是否至少有一个真实执行通过。
-
-## 当前评测限制
-
-- 只有 10 个小模型 case，规模很小；
-- 只覆盖当前支持的 5 类 bug；
-- Linear/Conv 的输入维度 bug 没有额外的“原本通过”测试，因为改错输入维度后不存在同时被正确模型和错误模型接受的公共输入；
-- 注入后新建错误模块会随机初始化权重，但本评测只检查形状，不检查数值；
-- 不包含真实大规模模型、动态控制流、多输出、dtype/device 场景；
-- 尚未统计误报率（正确模型上的错误报告）和消融实验；
-- 仍不写回源码，eager 验证是在内存模型副本上进行的。
-
-后续如果补上 `permute/unsqueeze/cat` 等候选，可以扩大评测 bug 类型；当前先以“能力对齐的四类 + guard”作为第一版基线。

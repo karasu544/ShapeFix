@@ -7,10 +7,6 @@
 - 修改 ``view/reshape`` 的目标常量；
 - 删除显式 ``matmul`` 参数上的 ``transpose``；
 - 反转一个 ``if`` 条件。
-
-``BugKind`` 中还保留 ``drop_unsqueeze``、``swap_permute``、``wrong_cat_dim``、
-``wrong_batch`` 等后续注入类型；当前修复器还没有对应候选，调用这些类型会抛出
-``NotImplementedError``。
 """
 
 from __future__ import annotations
@@ -30,27 +26,14 @@ from torch import nn
 
 
 class BugKind(StrEnum):
-    DROP_UNSQUEEZE = "drop_unsqueeze"
-    SWAP_PERMUTE = "swap_permute"
-    WRONG_RESHAPE = "wrong_reshape"
     WRONG_IN_FEATURES = "wrong_in_features"
     WRONG_CHANNELS = "wrong_channels"
-    WRONG_CAT_DIM = "wrong_cat_dim"
+    WRONG_RESHAPE = "wrong_reshape"
     DROP_TRANSPOSE = "drop_transpose"
-    WRONG_BATCH = "wrong_batch"
     WRONG_GUARD = "wrong_guard"
 
 
 BUG_KINDS: tuple[BugKind, ...] = tuple(BugKind)
-
-# 当前评测阶段实现的注入类型；其余类型保留在枚举中，后续再补。
-SUPPORTED_BUG_KINDS: tuple[BugKind, ...] = (
-    BugKind.WRONG_IN_FEATURES,
-    BugKind.WRONG_CHANNELS,
-    BugKind.WRONG_RESHAPE,
-    BugKind.DROP_TRANSPOSE,
-    BugKind.WRONG_GUARD,
-)
 
 
 def _replace_first(
@@ -225,4 +208,4 @@ def inject(module: Any, kind: BugKind, seed: int = 0) -> Any:
         return _inject_forward(module, _mutate_drop_transpose, kind.value, seed)
     if kind == BugKind.WRONG_GUARD:
         return _inject_forward(module, _mutate_guard, kind.value, seed)
-    raise NotImplementedError(f"暂不支持的 bug 注入类型: {kind}")
+    raise ValueError(f"未知的 bug 类型: {kind}")

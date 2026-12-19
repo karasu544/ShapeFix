@@ -84,12 +84,8 @@ MODULE_OPS = {
     "AdaptiveMaxPool2d": "adaptive_max_pool2d",
     "AdaptiveMaxPool3d": "adaptive_max_pool3d",
     "Embedding": "embedding",
-    "EmbeddingBag": "embedding_bag",
     "Upsample": "interpolate",
     "MultiheadAttention": "multi_head_attention_forward",
-    "LSTM": "lstm",
-    "GRU": "gru",
-    "RNN": "rnn",
 }
 
 OP_ALIASES = {

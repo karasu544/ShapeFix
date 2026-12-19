@@ -1,4 +1,4 @@
-"""其它算子：embedding、类型转换、size/numel、getattr、interpolate、RNN。"""
+"""其它算子：embedding、类型转换、size/numel、getattr、interpolate。"""
 
 from __future__ import annotations
 
@@ -32,14 +32,6 @@ def embedding(
     if dim is None:
         return [TOP]
     return [AbsTensor(idx.shape + (dim,), dtype=None, device=idx.device)]
-
-
-@register("embedding_bag")
-def embedding_bag(
-    ins: list[AbsVal], args: tuple[Any, ...], kwargs: dict[str, Any], ctx: Any
-) -> list[AbsVal]:
-    """EmbeddingBag 当前未实现，交由分析器标记为未知算子。"""
-    raise NotImplementedError("embedding_bag 当前未实现")
 
 
 @register(
@@ -232,9 +224,3 @@ def interpolate(
         return [TOP]
 
     return [AbsTensor(x.shape[:2] + out_sp, x.dtype, x.device)]
-
-
-@register("lstm", "gru", "rnn")
-def rnn(ins: list[AbsVal], args: tuple[Any, ...], kwargs: dict[str, Any], ctx: Any) -> list[AbsVal]:
-    """RNN/LSTM/GRU 形状复杂，当前未建模，交由分析器标记为未知算子。"""
-    raise NotImplementedError("RNN/LSTM/GRU 当前未实现")

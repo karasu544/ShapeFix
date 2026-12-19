@@ -5,17 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-# 语义风险：reshape 只改视图，permute 会改变元素排布，风险更高
-SEMANTIC_RISK: dict[str, int] = {
-    "unsqueeze": 1,
-    "squeeze": 1,
-    "flatten": 2,
-    "reshape": 2,
-    "expand": 3,
-    "transpose": 3,
-    "permute": 4,
-}
-
 
 @dataclass
 class Candidate:

@@ -8,7 +8,7 @@ from shapefix.eval.benchmark import (
     evaluate_case,
     run_benchmark,
 )
-from shapefix.eval.inject import BUG_KINDS, SUPPORTED_BUG_KINDS, BugKind, inject
+from shapefix.eval.inject import BUG_KINDS, BugKind, inject
 from shapefix.eval.validate import ExecutionResult, run_shape_test, run_with_shapes
 
 __all__ = [
@@ -17,7 +17,6 @@ __all__ = [
     "BugKind",
     "CaseResult",
     "ExecutionResult",
-    "SUPPORTED_BUG_KINDS",
     "build_cases",
     "evaluate_benchmark",
     "evaluate_case",

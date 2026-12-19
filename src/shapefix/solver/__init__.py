@@ -1,6 +1,5 @@
-"""约束求解：Z3 编码、可满足性与蕴含检查；反例模块保留接口。"""
+"""约束求解：Z3 编码、可满足性与蕴含检查。"""
 
-from shapefix.solver.counterexample import CounterExample, generate
 from shapefix.solver.encode import encode_error, is_satisfiable
 
-__all__ = ["CounterExample", "generate", "encode_error", "is_satisfiable"]
+__all__ = ["encode_error", "is_satisfiable"]

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import torch
 from torch import nn
 from torch.fx import GraphModule, symbolic_trace
 
@@ -37,14 +36,3 @@ def node_shape_table(
         if meta is not None:
             table[node.name] = tuple(meta.shape)
     return table
-
-
-def example_inputs_of(
-    module: nn.Module, spec: list[tuple[str, ...]], nvars: int
-) -> tuple[torch.Tensor, ...]:
-    """按输入规格生成用于追踪的具体输入张量。
-
-    当前追踪输入统一由 :func:`shapefix.frontend.loader.make_example_inputs`
-    构造；本函数尚未实现，保留函数签名供后续接口使用。
-    """
-    raise NotImplementedError("当前请使用 shapefix.frontend.loader.make_example_inputs")
