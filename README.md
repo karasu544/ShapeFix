@@ -104,8 +104,9 @@ contract clauses:
 
 `shapefix repair` 支持两类目标：
 
-- **具体形状测试**：输入形状 + 可选期望输出，可给多个，包括原本通过的测试；
-- **符号目标**：形如 `(B,D)` 的符号输入、目标条件（如 `D == 16`）、符号期望输出。
+- **具体形状测试**：一个或多个输入形状 + 可选期望输出，可给多个，包括原本通过的测试；
+- **符号目标**：一个或多个符号输入、目标条件（如 `D == 16`）、符号期望输出，或按路径给出期望输出；
+- 支持**多个符号目标**，所有目标都必须满足。
 
 修复引擎记录调用轨迹和数据/控制依赖，做动态反向切片，生成候选修改，应用后重新分析全部目标路径；
 符号目标用 Z3 检查 `T ∧ pc => pre` 和输出蕴含。
@@ -130,6 +131,24 @@ shapefix repair examples/mlp.py:MLP `
   --target-shape B,D --target-condition "D == 16" --expected-output B,4
 ```
 
+多输入、多符号目标、按路径期望输出：
+
+```powershell
+# 多输入用分号分隔
+shapefix repair examples/repair.py:TwoInputModel `
+  --target-shape "B,D;B,D" --target-condition "D == 16" --expected-output B,4
+
+# 按路径给出不同期望输出
+shapefix repair examples/repair.py:BranchLinear `
+  --target-shape B,D --target-condition "D == 16 or D == 8" `
+  --expected-output "D > 8 => B,2 | D <= 8 => B,4"
+
+# 多个符号目标
+shapefix repair examples/control_flow.py:IfModel `
+  --target-shape B,S,H --target-condition "S > 64" --expected-output B,S*H `
+  --target-shape B,S,H --target-condition "S <= 64" --expected-output B,S*H
+```
+
 分支、多测试、动态切片和 guard 候选：
 
 ```powershell
@@ -148,9 +167,9 @@ shapefix repair examples/repair.py:TwoBranchView `
 - `if` 条件取反（谓词翻转，风险较高）；
 - 组合编辑（默认最多 2 个编辑，迭代加深搜索）。
 
-验证方式：对每个候选重新走 AST 分析，展开分支和静态循环，检查所有目标测试；符号目标用 Z3
-验证所有目标可达路径。任何原本通过的测试被破坏、出现新错误或输出不符合期望，候选都会被拒绝。
-候选按编辑数和语义风险排序。支持 `--json`、`--max-edits`、`--target-condition`。
+验证方式：对每个候选重新走 AST 分析，展开分支和静态循环，检查所有目标测试/所有符号目标；
+符号目标用 Z3 验证所有目标可达路径。任何原本通过的测试被破坏、出现新错误或输出不符合期望，
+候选都会被拒绝。候选按编辑数和语义风险排序。支持 `--json`、`--max-edits`、`--target-condition`。
 
 详细介绍和限制见 [docs/repair.md](docs/repair.md)。当前没有实现的包括动态循环/循环边界修改、
 `permute/unsqueeze/squeeze/expand` 插入、频谱排序、Delta Debugging 最小化等。

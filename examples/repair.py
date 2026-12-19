@@ -98,3 +98,28 @@ class TransposeMatMul(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.matmul(x, x)
+
+
+class TwoInputModel(nn.Module):
+    """两个输入相加后进入 Linear。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return self.fc(x + y)
+
+
+class BranchLinear(nn.Module):
+    """两条分支都使用 Linear，但输入维度不同。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc_big = nn.Linear(32, 2)
+        self.fc_small = nn.Linear(8, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] > 8:
+            return self.fc_big(x)
+        return self.fc_small(x)

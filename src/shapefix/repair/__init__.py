@@ -18,7 +18,13 @@ from shapefix.repair.synthesis import (
     repair_model,
     run_repair,
 )
-from shapefix.repair.target import RepairSpec, ShapeTest, SymbolicTarget, parse_shape
+from shapefix.repair.target import (
+    ExpectedOutput,
+    RepairSpec,
+    ShapeTest,
+    SymbolicTarget,
+    parse_shape,
+)
 from shapefix.repair.transform import Transform, search_transforms
 
 __all__ = [
@@ -26,6 +32,7 @@ __all__ = [
     "CallArgOpEdit",
     "Candidate",
     "Edit",
+    "ExpectedOutput",
     "GuardEdit",
     "ModuleEdit",
     "RepairResult",

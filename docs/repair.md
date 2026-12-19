@@ -7,20 +7,53 @@
 ### 1. 具体形状测试
 
 ```python
-ShapeTest(input_shape=(2, 16), expected_output=(2, 4))
+ShapeTest(input_shapes=((2, 16),), expected_output=(2, 4))
+# 单输入简写仍可用：
+ShapeTest((2, 16), (2, 4))
 ```
 
+- 每个测试可以包含多个输入形状，按顺序对应 forward 的参数；
 - 输入和期望输出都是具体整数元组；
 - 可以给多个测试，包括原本通过的测试。原本通过的测试相当于课件里的“通过测试”，
   用来做灵活性（flexibility）检查。
+
+CLI 用分号分隔多个输入：
+
+```powershell
+shapefix repair examples/repair.py:TwoInputModel `
+  --target-shape "2,16;2,16" --expected-output 2,4
+```
 
 ### 2. 符号目标
 
 ```python
 SymbolicTarget(
-    input_tokens=("B", "D"),
+    inputs=(("B", "D"),),
     condition="D == 16",
     expected_tokens=("B", "4"),
+)
+```
+
+多输入：
+
+```python
+SymbolicTarget(
+    inputs=(("B", "D"), ("B", "D")),
+    condition="D == 16",
+    expected_tokens=("B", "4"),
+)
+```
+
+按路径给出不同期望输出：
+
+```python
+SymbolicTarget(
+    inputs=(("B", "D"),),
+    condition="D == 16 or D == 8",
+    expected_cases=(
+        ExpectedOutput("D > 8", ("B", "2")),
+        ExpectedOutput("D <= 8", ("B", "4")),
+    ),
 )
 ```
 
@@ -29,19 +62,37 @@ CLI：
 ```powershell
 shapefix repair examples/mlp.py:MLP `
   --target-shape B,D --target-condition "D == 16" --expected-output B,4
+
+# 多输入
+shapefix repair examples/repair.py:TwoInputModel `
+  --target-shape "B,D;B,D" --target-condition "D == 16" --expected-output B,4
+
+# 按路径期望输出
+shapefix repair examples/repair.py:BranchLinear `
+  --target-shape B,D --target-condition "D == 16 or D == 8" `
+  --expected-output "D > 8 => B,2 | D <= 8 => B,4"
+
+# 多个符号目标
+shapefix repair examples/control_flow.py:IfModel `
+  --target-shape B,S,H --target-condition "S > 64" --expected-output B,S*H `
+  --target-shape B,S,H --target-condition "S <= 64" --expected-output B,S*H
 ```
 
 - 输入维度可以是符号变量，`condition` 是额外的目标条件；
 - 期望输出可以是符号表达式，例如 `B,S*H`；
-- 验证不再只看具体测试，而是检查：
+- `expected_cases` 中的每个 case 有条件和期望输出；路径只有在**至少一个适用的 case**
+  的输出被 Z3 验证成立时才算通过；如果目标有期望输出但没有任何 case 适用，则判定失败；
+- 多个符号目标写在 `RepairSpec.symbolics` 中，所有目标都必须满足；
+- 验证检查：
 
 ```
-对每条目标可达路径 p：
+对每个目标的每条目标可达路径 p：
     T ∧ pc_p  =>  pre_p
-    T ∧ pc_p  =>  output_p == expected
+    对至少一个适用的期望输出 O：
+        T ∧ pc_p  =>  output_p == O
 ```
 
-这里的 `=>` 用 Z3 检查不可满足性（反例是否不可满足），不是简单代入。
+这里的 `=>` 用 Z3 检查不可满足性。
 
 ## 流程
 
@@ -235,12 +286,15 @@ forward:2 if condition -> not (...)
    输出不匹配时仍使用全部调用，不是严格切片。
 3. **符号目标候选推导有限**：模块维度/期望维度只有在目标条件下唯一确定时才能成为具体常量；
    符号输出主要靠 `view` 修改，不能自动推导一般符号表达式的新模块参数。
-4. **循环**：静态循环展开验证；动态循环和循环边界修改不支持。
-5. **控制流**：guard 只支持对 `if` 条件整体取反；不支持改比较符、改阈值、改循环条件。
-6. **模块修改会改变权重形状**；adapter 保留原模块权重但新增参数。候选不做权重迁移或训练。
-7. **不写回源文件**：只在内存副本上验证，CLI 输出编辑描述，不生成源码 patch。
-8. **验证是形状分析验证**，不做 eager 数值执行；遇到未知算子会判定候选不通过。
-9. **搜索不完备**：候选集、编辑数和候选验证次数都有上限；`not_found` 只表示范围内没找到。
-10. **自定义子模块/辅助函数不展开**，沿用 AST 前端限制。
-11. **未实现**：频谱/分支覆盖可疑度排序、Delta Debugging/ProbDD 编辑集最小化、
+4. **目标规格限制**：期望输出是单个张量形状，不支持多输出 tensor tuple；目标条件
+   只支持 `+ - *`、整数幂、比较和 `and/or/not`，不支持 `//`、`%` 和带符号的任意复杂表达式；
+   输入张量的顺序必须与 forward 参数一致。
+5. **循环**：静态循环展开验证；动态循环和循环边界修改不支持。
+6. **控制流**：guard 只支持对 `if` 条件整体取反；不支持改比较符、改阈值、改循环条件。
+7. **模块修改会改变权重形状**；adapter 保留原模块权重但新增参数。候选不做权重迁移或训练。
+8. **不写回源文件**：只在内存副本上验证，CLI 输出编辑描述，不生成源码 patch。
+9. **验证是形状分析验证**，不做 eager 数值执行；遇到未知算子会判定候选不通过。
+10. **搜索不完备**：候选集、编辑数和候选验证次数都有上限；`not_found` 只表示范围内没找到。
+11. **自定义子模块/辅助函数不展开**，沿用 AST 前端限制。
+12. **未实现**：频谱/分支覆盖可疑度排序、Delta Debugging/ProbDD 编辑集最小化、
     算法式调试的交互消歧。

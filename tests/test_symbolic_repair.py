@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from examples.control_flow import IfModel
 from examples.mlp import MLP
-from examples.repair import FlattenLinear, LoopView, TwoBranchView
+from examples.repair import BranchLinear, FlattenLinear, LoopView, TwoBranchView, TwoInputModel
 
 from shapefix.repair.synthesis import repair_model
-from shapefix.repair.target import RepairSpec, SymbolicTarget
+from shapefix.repair.target import ExpectedOutput, RepairSpec, SymbolicTarget
 
 
 def _repair(model, target: SymbolicTarget, max_edits: int = 2):
@@ -71,3 +71,43 @@ def test_symbolic_flatten_before_linear() -> None:
     assert result.status == "repaired"
     texts = [text for group in _edit_texts(result) for text in group]
     assert any("insert flatten(1)" in text for text in texts)
+
+
+def test_symbolic_multi_input() -> None:
+    target = SymbolicTarget(
+        (("B", "D"), ("B", "D")),
+        condition="D == 16",
+        expected_tokens=("B", "4"),
+    )
+    result = _repair(TwoInputModel(), target)
+    assert result.status == "repaired"
+    texts = {tuple(group) for group in _edit_texts(result)}
+    assert ("fc.in_features -> 16",) in texts
+    assert ("insert Linear(16, 8) adapter before fc",) in texts
+
+
+def test_symbolic_expected_cases() -> None:
+    target = SymbolicTarget(
+        (("B", "D"),),
+        condition="D == 16 or D == 8",
+        expected_cases=(
+            ExpectedOutput("D > 8", ("B", "2")),
+            ExpectedOutput("D <= 8", ("B", "4")),
+        ),
+    )
+    result = _repair(BranchLinear(), target)
+    assert result.status == "repaired"
+    texts = {tuple(group) for group in _edit_texts(result)}
+    assert ("fc_big.in_features -> 16",) in texts
+
+
+def test_multiple_symbolic_targets() -> None:
+    targets = [
+        SymbolicTarget(("B", "S", "H"), condition="S > 64", expected_tokens=("B", "S*H")),
+        SymbolicTarget(("B", "S", "H"), condition="S <= 64", expected_tokens=("B", "S*H")),
+    ]
+    result = repair_model(IfModel(), RepairSpec(symbolics=targets))
+    assert result.status == "repaired"
+    assert len(result.symbolics) == 2
+    texts = [text for group in _edit_texts(result) for text in group]
+    assert any("view/reshape target constant -> -1" in text for text in texts)

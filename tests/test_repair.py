@@ -14,6 +14,7 @@ from examples.repair import (
     LoopView,
     TransposeMatMul,
     TwoBranchView,
+    TwoInputModel,
 )
 
 from shapefix.frontend.ast_frontend import analyze_ast
@@ -171,3 +172,15 @@ def test_transpose_before_matmul() -> None:
     assert result.status == "repaired"
     texts = [text for group in _edit_texts(result) for text in group]
     assert any("arg 1 insert transpose(-1, -2)" in text for text in texts)
+
+
+def test_multi_input_shape_test() -> None:
+    test = ShapeTest(
+        input_shapes=((2, 16), (2, 16)),
+        expected_output=(2, 4),
+    )
+    result = _repair(TwoInputModel(), [test])
+    assert result.status == "repaired"
+    descriptions = {tuple(group) for group in _edit_texts(result)}
+    assert ("fc.in_features -> 16",) in descriptions
+    assert ("insert Linear(16, 8) adapter before fc",) in descriptions

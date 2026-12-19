@@ -36,9 +36,12 @@ from shapefix.repair.edits import (
 from shapefix.repair.provenance import dynamic_backward_slice
 from shapefix.repair.rank import Candidate, rank_candidates
 from shapefix.repair.target import (
+    ExpectedOutput,
     RepairSpec,
     ShapeTest,
     SymbolicTarget,
+    parse_input_shapes,
+    parse_input_token_groups,
     parse_shape,
     parse_tokens,
 )
@@ -70,6 +73,7 @@ class RepairResult:
     message: str = ""
     searches: int = 0
     symbolic: SymbolicDiagnosis | None = None
+    symbolics: list[SymbolicDiagnosis] = field(default_factory=list)
 
 
 def _shape_tuple(shape: tuple[Any, ...] | None) -> tuple[int, ...] | None:
@@ -93,7 +97,7 @@ def _output_shape(value: AbsVal) -> tuple[int, ...] | None:
 def _build_specs(tests: list[ShapeTest]) -> list[SymbolicSpec]:
     specs: list[SymbolicSpec] = []
     for test in tests:
-        raw = [",".join(str(d) for d in test.input_shape)]
+        raw = [",".join(str(d) for d in shape) for shape in test.input_shapes]
         example = make_example_inputs(raw)
         specs.append(build_spec(raw, example))
     return specs
@@ -568,15 +572,16 @@ def _generate_edits(
 
 
 def repair_model(model: nn.Module, spec: RepairSpec) -> RepairResult:
-    if spec.symbolic is not None and spec.tests:
+    targets = spec.all_symbolics()
+    if targets and spec.tests:
         raise ValueError("不能同时指定具体形状测试和符号目标")
-    if spec.symbolic is None and not spec.tests:
+    if not targets and not spec.tests:
         raise ValueError("至少需要一个形状测试")
     try:
         base_fdef, _ = get_forward_ast(model)
     except UnsupportedError as exc:
         return RepairResult(status="unsupported", tests=[], message=str(exc))
-    if spec.symbolic is not None:
+    if targets:
         from shapefix.repair.symbolic import repair_symbolic
 
         return repair_symbolic(model, spec, base_fdef)
@@ -648,6 +653,16 @@ def repair_model(model: nn.Module, spec: RepairSpec) -> RepairResult:
 # ---------------------------------------------------------------------------
 
 
+def _symbolic_to_json(diagnosis: SymbolicDiagnosis) -> dict[str, Any]:
+    return {
+        "target": diagnosis.target.label(),
+        "passed": diagnosis.passed,
+        "reasons": diagnosis.reasons,
+        "feasible_paths": diagnosis.feasible_paths,
+        "failing_paths": diagnosis.failing_paths,
+    }
+
+
 def _result_to_json(result: RepairResult) -> dict[str, Any]:
     return {
         "status": result.status,
@@ -656,6 +671,7 @@ def _result_to_json(result: RepairResult) -> dict[str, Any]:
         "tests": [
             {
                 "name": d.test.name,
+                "input_shapes": [list(shape) for shape in d.test.input_shapes],
                 "input_shape": list(d.test.input_shape),
                 "expected_output": list(d.test.expected_output) if d.test.expected_output else None,
                 "passed": d.passed,
@@ -673,26 +689,37 @@ def _result_to_json(result: RepairResult) -> dict[str, Any]:
             }
             for c in result.candidates
         ],
-        "symbolic": (
-            None
-            if result.symbolic is None
-            else {
-                "target": result.symbolic.target.label(),
-                "passed": result.symbolic.passed,
-                "reasons": result.symbolic.reasons,
-                "feasible_paths": result.symbolic.feasible_paths,
-                "failing_paths": result.symbolic.failing_paths,
-            }
-        ),
+        "symbolic": (None if result.symbolic is None else _symbolic_to_json(result.symbolic)),
+        "symbolics": [_symbolic_to_json(d) for d in result.symbolics],
     }
 
 
-def _is_concrete_shape(raw: str) -> bool:
+def _is_concrete_target(raw: str) -> bool:
     try:
-        parse_shape(raw)
+        parse_input_shapes(raw)
         return True
     except ValueError:
         return False
+
+
+def _parse_expected_spec(
+    raw: str,
+) -> tuple[tuple[str, ...] | None, tuple[ExpectedOutput, ...]]:
+    """解析符号目标的期望输出；支持 ``cond => B,64 | cond => B,S*H``。"""
+    if "=>" not in raw:
+        return parse_tokens(raw), ()
+    cases: list[ExpectedOutput] = []
+    for part in raw.split("|"):
+        if "=>" not in part:
+            raise ValueError(f"期望输出 case 必须包含 =>: {part!r}")
+        condition, output = part.split("=>", 1)
+        cases.append(
+            ExpectedOutput(
+                condition=condition.strip() or None,
+                output=parse_tokens(output),
+            )
+        )
+    return None, tuple(cases)
 
 
 def run_repair(
@@ -701,7 +728,7 @@ def run_repair(
     expected_outputs: list[str],
     as_json: bool,
     max_edits: int = 2,
-    target_condition: str = "",
+    target_condition: str | list[str] = "",
 ) -> int:
     console = Console()
     if not target_shapes:
@@ -710,32 +737,49 @@ def run_repair(
     if expected_outputs and len(expected_outputs) != len(target_shapes):
         console.print("[red]--expected-output 的数量必须与 --target-shape 一致[/red]")
         return 2
-    concrete = [_is_concrete_shape(raw) for raw in target_shapes]
+    if isinstance(target_condition, list):
+        conditions = target_condition
+    else:
+        conditions = [target_condition] if target_condition else []
+    if conditions and len(conditions) != len(target_shapes):
+        console.print("[red]--target-condition 的数量必须与 --target-shape 一致[/red]")
+        return 2
+    concrete = [_is_concrete_target(raw) for raw in target_shapes]
     if any(not flag for flag in concrete):
-        if len(target_shapes) != 1:
-            console.print("[red]符号目标一次只支持一个 --target-shape[/red]")
+        if not all(not flag for flag in concrete):
+            console.print("[red]不能混合具体形状测试和符号目标[/red]")
             return 2
-        if len(expected_outputs) > 1:
-            console.print("[red]符号目标最多一个 --expected-output[/red]")
+        if conditions and any(not condition for condition in conditions):
+            console.print("[red]符号目标条件不能为空[/red]")
             return 2
         try:
-            symbolic = SymbolicTarget(
-                input_tokens=parse_tokens(target_shapes[0]),
-                condition=target_condition or None,
-                expected_tokens=(parse_tokens(expected_outputs[0]) if expected_outputs else None),
-            )
+            symbolics: list[SymbolicTarget] = []
+            for i, raw in enumerate(target_shapes):
+                expected_tokens: tuple[str, ...] | None = None
+                expected_cases: tuple[ExpectedOutput, ...] = ()
+                if expected_outputs:
+                    expected_tokens, expected_cases = _parse_expected_spec(expected_outputs[i])
+                symbolics.append(
+                    SymbolicTarget(
+                        inputs=parse_input_token_groups(raw),
+                        condition=(conditions[i] if conditions else None),
+                        expected_tokens=expected_tokens,
+                        expected_cases=expected_cases,
+                        name=f"symbolic{i}",
+                    )
+                )
         except ValueError as exc:
             console.print(f"[red]{exc}[/red]")
             return 2
-        spec = RepairSpec(tests=[], symbolic=symbolic, max_edits=max_edits)
+        spec = RepairSpec(tests=[], symbolics=symbolics, max_edits=max_edits)
     else:
-        if target_condition:
+        if conditions:
             console.print("[red]--target-condition 只用于符号目标[/red]")
             return 2
         try:
             tests = [
                 ShapeTest(
-                    input_shape=parse_shape(raw),
+                    input_shapes=parse_input_shapes(raw),
                     expected_output=parse_shape(expected) if expected else None,
                     name=f"test{i}",
                 )
@@ -767,21 +811,25 @@ def run_repair(
     if as_json:
         console.print_json(json.dumps(_result_to_json(result), ensure_ascii=False))
     else:
-        if result.symbolic is not None:
-            console.print(f"target: {result.symbolic.target.label()}")
-            if result.symbolic.reasons:
-                console.print("reasons: " + "; ".join(result.symbolic.reasons))
-            console.print(
-                f"feasible paths: {result.symbolic.feasible_paths}, "
-                f"failing paths: {result.symbolic.failing_paths}"
+        if result.symbolics or result.symbolic is not None:
+            diagnoses = result.symbolics or (
+                [result.symbolic] if result.symbolic is not None else []
             )
+            for diagnosis in diagnoses:
+                console.print(f"target: {diagnosis.target.label()}")
+                if diagnosis.reasons:
+                    console.print("reasons: " + "; ".join(diagnosis.reasons))
+                console.print(
+                    f"feasible paths: {diagnosis.feasible_paths}, "
+                    f"failing paths: {diagnosis.failing_paths}"
+                )
         else:
             console.print("target tests:")
-            for diagnosis in result.tests:
-                label_status = "PASS" if diagnosis.passed else "FAIL"
-                line = f"  {diagnosis.test.label()}  [{label_status}]"
-                if diagnosis.reasons:
-                    line += "  " + "; ".join(diagnosis.reasons)
+            for test_diagnosis in result.tests:
+                label_status = "PASS" if test_diagnosis.passed else "FAIL"
+                line = f"  {test_diagnosis.test.label()}  [{label_status}]"
+                if test_diagnosis.reasons:
+                    line += "  " + "; ".join(test_diagnosis.reasons)
                 console.print(line)
         console.print(f"status: {result.status}")
         if result.message:

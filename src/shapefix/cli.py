@@ -45,18 +45,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-shape",
         action="append",
         default=[],
-        help="目标输入形状：具体如 2,128,8，或符号如 B,S,H（符号目标一次一个）",
+        help="目标输入形状：具体如 2,128,8，或符号如 B,S,H；"
+        "多输入用分号分隔，可重复表示多个测试/目标",
     )
     repair.add_argument(
         "--expected-output",
         action="append",
         default=[],
-        help="期望输出形状，与 --target-shape 按顺序对应（可省略；符号表达式如 B,S*H）",
+        help="期望输出形状，与 --target-shape 按顺序对应；"
+        '符号目标可用 "条件=>输出|条件=>输出" 写路径相关期望',
     )
     repair.add_argument(
         "--target-condition",
-        default="",
-        help='符号目标条件，例如 "S > 64" 或 "D == 16"（仅用于符号目标）',
+        action="append",
+        default=[],
+        help='符号目标条件，例如 "S > 64" 或 "D == 16"；可重复并与 --target-shape 按顺序对应',
     )
     repair.add_argument("--max-edits", type=int, default=2, help="最多组合多少个编辑")
     repair.add_argument("--json", action="store_true", help="以 JSON 输出")

@@ -26,6 +26,7 @@ from shapefix.repair.edits import (
     Edit,
     GuardEdit,
     ModuleEdit,
+    ViewEdit,
     apply_edits,
     edits_conflict,
     find_call,
@@ -49,6 +50,20 @@ from shapefix.solver.encode import check_constraints
 
 
 @dataclass
+class ExpectedSpec:
+    condition: Any | None
+    output: tuple[Poly, ...]
+
+
+@dataclass
+class PreparedTarget:
+    target: SymbolicTarget
+    spec: SymbolicSpec
+    constraints: list[Any]
+    expected_specs: list[ExpectedSpec]
+
+
+@dataclass
 class SymbolicPathDiagnosis:
     trace: PathTrace
     feasible: bool
@@ -57,12 +72,12 @@ class SymbolicPathDiagnosis:
     bad_record_ids: set[int] = field(default_factory=set)
     output_mismatch: bool = False
     reasons: list[str] = field(default_factory=list)
+    expected_options: list[tuple[Poly, ...]] = field(default_factory=list)
 
 
 @dataclass
 class SymbolicAnalysis:
     target: SymbolicTarget
-    expected: tuple[Poly, ...] | None
     constraints: list[Any]
     contract: Contract
     paths: list[SymbolicPathDiagnosis]
@@ -101,13 +116,14 @@ def _unique_value(expr: Any, assumptions: list[Any], nvars: int) -> int | None:
 
 def _analyze_symbolic(
     model: nn.Module,
-    spec: SymbolicSpec,
-    target: SymbolicTarget,
-    constraints: list[Any],
-    expected: tuple[Poly, ...] | None,
+    prepared: PreparedTarget,
     *,
     fdef_override: ast.FunctionDef | None = None,
 ) -> SymbolicAnalysis:
+    spec = prepared.spec
+    target = prepared.target
+    constraints = prepared.constraints
+    expected_specs = prepared.expected_specs
     nvars = spec.nvars
     contract, traces = analyze_paths(model, spec, fdef_override=fdef_override)
     paths: list[SymbolicPathDiagnosis] = []
@@ -153,18 +169,46 @@ def _analyze_symbolic(
                     reasons.append(f"{record.op}: 前置条件蕴含未知")
 
         output_mismatch = False
-        if expected is not None:
+        expected_options: list[tuple[Poly, ...]] = []
+        if expected_specs:
             output = trace.contract.output
-            if not isinstance(output, AbsTensor) or len(output.shape) != len(expected):
+            if not isinstance(output, AbsTensor):
                 output_mismatch = True
                 reasons.append("输出形状未知或秩不符合期望")
             else:
-                for out_dim, exp_dim in zip(output.shape, expected, strict=True):
-                    implied = _implies(assumptions, ("eq", out_dim, exp_dim), nvars)
-                    if implied is not True:
+                unknown_condition = False
+                for expected_spec in expected_specs:
+                    if expected_spec.condition is None:
+                        expected_options.append(expected_spec.output)
+                    else:
+                        condition_implied = _implies(assumptions, expected_spec.condition, nvars)
+                        if condition_implied is True:
+                            expected_options.append(expected_spec.output)
+                        elif condition_implied is None:
+                            unknown_condition = True
+                            reasons.append("期望输出条件蕴含未知")
+                if unknown_condition:
+                    output_mismatch = True
+                if not expected_options:
+                    output_mismatch = True
+                    reasons.append("没有适用的期望输出")
+                else:
+                    matched = False
+                    for option in expected_options:
+                        if len(output.shape) != len(option):
+                            continue
+                        ok = True
+                        for out_dim, exp_dim in zip(output.shape, option, strict=True):
+                            implied = _implies(assumptions, ("eq", out_dim, exp_dim), nvars)
+                            if implied is not True:
+                                ok = False
+                                break
+                        if ok:
+                            matched = True
+                            break
+                    if not matched:
                         output_mismatch = True
                         reasons.append("输出形状不被目标蕴含")
-                        break
 
         passed = not reasons
         if not passed:
@@ -178,6 +222,7 @@ def _analyze_symbolic(
                 bad_record_ids=bad_ids,
                 output_mismatch=output_mismatch,
                 reasons=reasons,
+                expected_options=expected_options,
             )
         )
 
@@ -191,7 +236,6 @@ def _analyze_symbolic(
     passed = feasible_paths > 0 and failing_paths == 0 and unknown_paths == 0
     return SymbolicAnalysis(
         target=target,
-        expected=expected,
         constraints=constraints,
         contract=contract,
         paths=paths,
@@ -209,8 +253,8 @@ def _symbolic_view_candidates(
     expected: tuple[Poly, ...] | None,
     assumptions: list[Any],
     nvars: int,
-) -> set[Edit]:
-    edits: set[Edit] = set()
+) -> set[ViewEdit]:
+    edits: set[ViewEdit] = set()
     edits.update(_view_candidates(record, fdef, None))
     if expected is None:
         return edits
@@ -309,11 +353,13 @@ def _generate_symbolic_edits(
             if record.record_id not in allowed_ids or record.unknown:
                 continue
             if record.op in ("view", "reshape"):
-                edits.update(
-                    _symbolic_view_candidates(
-                        record, fdef, analysis.expected, path.assumptions, nvars
-                    )
-                )
+                edits.update(_symbolic_view_candidates(record, fdef, None, path.assumptions, nvars))
+                for option in path.expected_options:
+                    for view_edit in _symbolic_view_candidates(
+                        record, fdef, option, path.assumptions, nvars
+                    ):
+                        if view_edit.kind == "constant_value":
+                            edits.add(view_edit)
             if record.op in ("matmul", "bmm", "mm"):
                 edits.update(_matmul_transpose_symbolic(record, fdef, path.assumptions, nvars))
                 continue
@@ -393,12 +439,13 @@ def _generate_symbolic_edits(
                     path.output_mismatch
                     and output_shape is not None
                     and record.output_shape == output_shape
-                    and analysis.expected is not None
-                    and len(analysis.expected) == len(output_shape)
                 ):
-                    new_out = _unique_value(analysis.expected[-1], path.assumptions, nvars)
-                    if new_out is not None and new_out != module.out_features:
-                        edits.add(ModuleEdit("linear_out", record.module_path, new_out))
+                    for option in path.expected_options:
+                        if len(option) != len(output_shape):
+                            continue
+                        new_out = _unique_value(option[-1], path.assumptions, nvars)
+                        if new_out is not None and new_out != module.out_features:
+                            edits.add(ModuleEdit("linear_out", record.module_path, new_out))
             elif isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
                 if record_bad:
                     value = (
@@ -438,13 +485,14 @@ def _generate_symbolic_edits(
                     path.output_mismatch
                     and output_shape is not None
                     and record.output_shape == output_shape
-                    and analysis.expected is not None
                     and len(output_shape) > 1
-                    and len(analysis.expected) == len(output_shape)
                 ):
-                    new_out = _unique_value(analysis.expected[1], path.assumptions, nvars)
-                    if new_out is not None and new_out != module.out_channels:
-                        edits.add(ModuleEdit("conv_out", record.module_path, new_out))
+                    for option in path.expected_options:
+                        if len(option) != len(output_shape):
+                            continue
+                        new_out = _unique_value(option[1], path.assumptions, nvars)
+                        if new_out is not None and new_out != module.out_channels:
+                            edits.add(ModuleEdit("conv_out", record.module_path, new_out))
             elif isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
                 if record_bad:
                     value = (
@@ -498,87 +546,113 @@ def _generate_symbolic_edits(
                 and path.output_mismatch
                 and output_shape is not None
                 and record.output_shape == output_shape
-                and analysis.expected is not None
-                and len(analysis.expected) == len(output_shape)
             ):
-                new_out = _unique_value(analysis.expected[-1], path.assumptions, nvars)
-                if new_out is not None and new_out != module.embedding_dim:
-                    edits.add(ModuleEdit("embedding_dim", record.module_path, new_out))
+                for option in path.expected_options:
+                    if len(option) != len(output_shape):
+                        continue
+                    new_out = _unique_value(option[-1], path.assumptions, nvars)
+                    if new_out is not None and new_out != module.embedding_dim:
+                        edits.add(ModuleEdit("embedding_dim", record.module_path, new_out))
 
     ordered = sorted(edits, key=lambda edit: (edit.risk, edit.describe()))
     return ordered[:max_candidates]
 
 
 def _symbolic_spec(target: SymbolicTarget) -> SymbolicSpec:
-    raw = [",".join(target.input_tokens)]
+    raw = [",".join(tokens) for tokens in target.inputs]
     example = make_example_inputs(raw)
     return build_spec(raw, example)
 
 
-def repair_symbolic(model: nn.Module, spec: RepairSpec, base_fdef: ast.FunctionDef) -> RepairResult:
-    target = spec.symbolic
-    if target is None:
-        raise ValueError("缺少符号目标")
+def _prepare_target(target: SymbolicTarget) -> PreparedTarget:
     symbolic_spec = _symbolic_spec(target)
-    nvars = symbolic_spec.nvars
     condition = parse_target_condition(target.condition, symbolic_spec.var_names)
     constraints: list[Any] = [] if condition is None else [condition]
-    expected = parse_expected_tokens(target.expected_tokens, symbolic_spec.var_names)
-
-    target_sat, _ = check_constraints(constraints, nvars)
-    if target_sat is False:
-        diagnosis = SymbolicDiagnosis(
-            target=target,
-            passed=False,
-            reasons=["目标条件不可满足"],
-            feasible_paths=0,
-            failing_paths=0,
+    expected_specs: list[ExpectedSpec] = []
+    if target.expected_tokens:
+        expected = parse_expected_tokens(target.expected_tokens, symbolic_spec.var_names)
+        if expected is not None:
+            expected_specs.append(ExpectedSpec(None, expected))
+    for case in target.expected_cases:
+        case_condition = (
+            parse_target_condition(case.condition, symbolic_spec.var_names)
+            if case.condition
+            else None
         )
-        return RepairResult(
-            status="not_found",
-            tests=[],
-            message="目标条件不可满足",
-            symbolic=diagnosis,
-        )
-    if target_sat is None:
-        diagnosis = SymbolicDiagnosis(
-            target=target,
-            passed=False,
-            reasons=["目标条件可满足性未知"],
-            feasible_paths=0,
-            failing_paths=0,
-        )
-        return RepairResult(
-            status="not_found",
-            tests=[],
-            message="目标条件可满足性未知",
-            symbolic=diagnosis,
-        )
-
-    base = _analyze_symbolic(model, symbolic_spec, target, constraints, expected)
-    base_summary = SymbolicDiagnosis(
+        if not case.output:
+            continue
+        case_output = parse_expected_tokens(case.output, symbolic_spec.var_names)
+        if case_output is not None:
+            expected_specs.append(ExpectedSpec(case_condition, case_output))
+    return PreparedTarget(
         target=target,
-        passed=base.passed,
-        reasons=list(base.reasons),
-        feasible_paths=base.feasible_paths,
-        failing_paths=base.failing_paths,
+        spec=symbolic_spec,
+        constraints=constraints,
+        expected_specs=expected_specs,
     )
-    if base.passed:
+
+
+def _summary(analysis: SymbolicAnalysis) -> SymbolicDiagnosis:
+    return SymbolicDiagnosis(
+        target=analysis.target,
+        passed=analysis.passed,
+        reasons=list(analysis.reasons),
+        feasible_paths=analysis.feasible_paths,
+        failing_paths=analysis.failing_paths,
+    )
+
+
+def _not_found(
+    message: str,
+    summaries: list[SymbolicDiagnosis],
+    *,
+    searches: int = 0,
+) -> RepairResult:
+    return RepairResult(
+        status="not_found",
+        tests=[],
+        message=message,
+        searches=searches,
+        symbolic=summaries[0] if summaries else None,
+        symbolics=summaries,
+    )
+
+
+def repair_symbolic(model: nn.Module, spec: RepairSpec, base_fdef: ast.FunctionDef) -> RepairResult:
+    targets = spec.all_symbolics()
+    if not targets:
+        raise ValueError("缺少符号目标")
+    prepared_list = [_prepare_target(target) for target in targets]
+    base_analyses = [_analyze_symbolic(model, prepared) for prepared in prepared_list]
+    summaries = [_summary(analysis) for analysis in base_analyses]
+
+    if all(analysis.passed for analysis in base_analyses):
         return RepairResult(
             status="already_satisfied",
             tests=[],
             message="符号目标已经满足",
-            symbolic=base_summary,
+            symbolic=summaries[0] if summaries else None,
+            symbolics=summaries,
         )
+    if any(analysis.feasible_paths == 0 for analysis in base_analyses):
+        return _not_found("存在没有可达目标路径的目标", summaries)
 
-    candidates = _generate_symbolic_edits(model, base_fdef, base, nvars, spec.max_candidates)
-    if not candidates:
-        return RepairResult(
-            status="not_found",
-            tests=[],
-            message="没有生成任何候选修改",
-            symbolic=base_summary,
+    candidates_set: set[Edit] = set()
+    for prepared, analysis in zip(prepared_list, base_analyses, strict=True):
+        candidates_set.update(
+            _generate_symbolic_edits(
+                model,
+                base_fdef,
+                analysis,
+                prepared.spec.nvars,
+                spec.max_candidates,
+            )
         )
+    candidates = sorted(candidates_set, key=lambda edit: (edit.risk, edit.describe()))[
+        : spec.max_candidates
+    ]
+    if not candidates:
+        return _not_found("没有生成任何候选修改", summaries)
 
     verified: list[Candidate] = []
     searches = 0
@@ -594,15 +668,11 @@ def repair_symbolic(model: nn.Module, spec: RepairSpec, base_fdef: ast.FunctionD
                 exhausted = True
                 break
             new_model, new_fdef = apply_edits(model, base_fdef, list(combo))
-            result = _analyze_symbolic(
-                new_model,
-                symbolic_spec,
-                target,
-                constraints,
-                expected,
-                fdef_override=new_fdef,
-            )
-            if result.passed:
+            analyses = [
+                _analyze_symbolic(new_model, prepared, fdef_override=new_fdef)
+                for prepared in prepared_list
+            ]
+            if all(analysis.passed for analysis in analyses):
                 depth_found.append(
                     Candidate(
                         edits=list(combo),
@@ -624,16 +694,15 @@ def repair_symbolic(model: nn.Module, spec: RepairSpec, base_fdef: ast.FunctionD
             candidates=verified,
             message=f"找到 {len(verified)} 个已验证修复",
             searches=searches,
-            symbolic=base_summary,
+            symbolic=summaries[0] if summaries else None,
+            symbolics=summaries,
         )
-    return RepairResult(
-        status="not_found",
-        tests=[],
-        message=(
+    return _not_found(
+        (
             "搜索预算内未找到修复"
             if exhausted
             else f"在最多 {spec.max_edits} 个编辑内未找到已验证修复"
         ),
+        summaries,
         searches=searches,
-        symbolic=base_summary,
     )

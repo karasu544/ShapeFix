@@ -16,14 +16,22 @@ from shapefix.domain.poly import Poly
 
 @dataclass(frozen=True)
 class ShapeTest:
-    """一个具体形状测试：输入形状 + 可选的期望输出形状。"""
+    """一个具体形状测试：一个或多个输入 + 可选的期望输出形状。"""
 
-    input_shape: tuple[int, ...]
+    input_shapes: tuple[tuple[int, ...], ...]
     expected_output: tuple[int, ...] | None = None
     name: str = ""
 
+    def __post_init__(self) -> None:
+        if self.input_shapes and isinstance(self.input_shapes[0], int):
+            object.__setattr__(self, "input_shapes", (tuple(self.input_shapes),))
+
+    @property
+    def input_shape(self) -> tuple[int, ...]:
+        return self.input_shapes[0]
+
     def label(self) -> str:
-        src = "(" + ", ".join(str(d) for d in self.input_shape) + ")"
+        src = "; ".join(format_shape(shape) for shape in self.input_shapes)
         dst = (
             "(" + ", ".join(str(d) for d in self.expected_output) + ")"
             if self.expected_output is not None
@@ -33,17 +41,39 @@ class ShapeTest:
 
 
 @dataclass(frozen=True)
-class SymbolicTarget:
-    """一个符号目标：输入形状变量、可选的目标条件与期望输出表达式。"""
+class ExpectedOutput:
+    """一个带条件的期望输出；condition 为 None 表示全局期望。"""
 
-    input_tokens: tuple[str, ...]
+    condition: str | None
+    output: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SymbolicTarget:
+    """一个符号目标：一个或多个输入、目标条件与期望输出。"""
+
+    inputs: tuple[tuple[str, ...], ...]
     condition: str | None = None
     expected_tokens: tuple[str, ...] | None = None
+    expected_cases: tuple[ExpectedOutput, ...] = ()
     name: str = "symbolic"
 
+    def __post_init__(self) -> None:
+        if self.inputs and isinstance(self.inputs[0], str):
+            object.__setattr__(self, "inputs", (tuple(self.inputs),))
+
+    @property
+    def input_tokens(self) -> tuple[str, ...]:
+        return self.inputs[0]
+
     def label(self) -> str:
-        src = "(" + ", ".join(self.input_tokens) + ")"
-        dst = "(" + ", ".join(self.expected_tokens) + ")" if self.expected_tokens else "?"
+        src = "; ".join("(" + ", ".join(tokens) + ")" for tokens in self.inputs)
+        if self.expected_tokens:
+            dst = "(" + ", ".join(self.expected_tokens) + ")"
+        elif self.expected_cases:
+            dst = f"{len(self.expected_cases)} cases"
+        else:
+            dst = "?"
         cond = f" if {self.condition}" if self.condition else ""
         return f"{self.name}: {src}{cond} -> {dst}"
 
@@ -56,6 +86,14 @@ class RepairSpec:
     max_edits: int = 2
     max_candidates: int = 200
     symbolic: SymbolicTarget | None = None
+    symbolics: list[SymbolicTarget] = field(default_factory=list)
+
+    def all_symbolics(self) -> list[SymbolicTarget]:
+        targets: list[SymbolicTarget] = []
+        if self.symbolic is not None:
+            targets.append(self.symbolic)
+        targets.extend(self.symbolics)
+        return targets
 
 
 def parse_shape(raw: str) -> tuple[int, ...]:
@@ -81,6 +119,22 @@ def parse_tokens(raw: str) -> tuple[str, ...]:
     if not parts:
         raise ValueError("空的形状表达式")
     return tuple(parts)
+
+
+def parse_input_shapes(raw: str) -> tuple[tuple[int, ...], ...]:
+    """解析一个测试的多个输入形状，用 ``;`` 分隔。"""
+    parts = [p.strip() for p in raw.split(";") if p.strip()]
+    if not parts:
+        raise ValueError("空的输入形状")
+    return tuple(parse_shape(part) for part in parts)
+
+
+def parse_input_token_groups(raw: str) -> tuple[tuple[str, ...], ...]:
+    """解析符号目标的多个输入维度，用 ``;`` 分隔。"""
+    parts = [p.strip() for p in raw.split(";") if p.strip()]
+    if not parts:
+        raise ValueError("空的符号输入形状")
+    return tuple(parse_tokens(part) for part in parts)
 
 
 def _var_index(name: str, var_names: tuple[str, ...]) -> int:
