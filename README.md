@@ -6,6 +6,8 @@ ShapeFix 把 PyTorch 模型经 `torch.fx` 转为 SSA 形式的计算图，用多
 在图上做前向抽象解释；支持在 assume 模式下推断模块的形状契约，保留形状错误检测能力，
 并支持基于形状测试的目标导向修复合成。
 
+项目报告见 [docs/report.md](docs/report.md)。
+
 ## 环境
 
 - Python **>= 3.11**（开发和测试环境为 Python 3.13.2）
