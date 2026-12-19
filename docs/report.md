@@ -66,6 +66,232 @@ Python 模型
 | `eval` | bug 注入、真实执行验证和修复 benchmark |
 | `cli` | `analyze`、`contract`、`repair`、`eval` 命令 |
 
+### 2.1 整体工作流程
+
+ShapeFix 的端到端流程可以分为输入、前端选择、符号化、抽象解释、契约/诊断、修复搜索和独立评测几个阶段。
+
+| 阶段 | 输入 | 关键动作 | 输出 |
+|---|---|---|---|
+| 1. 加载模型 | `file:Class` | 导入源文件并实例化模型 | `nn.Module` |
+| 2. 选择前端 | 命令和模型结构 | fx / AST / 自动选择 | 计算图或 AST 执行轨迹 |
+| 3. 维度符号化 | 形状字符串 | 分配共享形状变量，构造 `SymbolicSpec` | 符号输入形状 |
+| 4. 抽象解释 | 图或 AST + 符号输入 | 正向传播、收集错误/前置条件、路径分叉 | 形状表、路径和约束 |
+| 5. 结果消费 | 诊断或目标规格 | 输出契约、定位候选和修复搜索 | 契约、候选或评测结果 |
+
+具体过程如下。
+
+#### 第 0 步：模型和输入
+
+用户通过 CLI 指定模型类和形状，例如：
+
+```powershell
+shapefix contract examples/mlp.py:MLP --input-shape B,D
+shapefix repair examples/mlp.py:MLP --target-shape 2,16 --expected-output 2,4
+```
+
+`load_model` 负责加载 `文件:类名` 并实例化模型。输入形状可以是具体整数（如 `2,16`），
+也可以是符号（如 `B,D`）。同一命令中的所有张量共享形状变量，因此不同输入之间的维度关系
+会被保留。
+
+#### 第 1 步：选择前端
+
+不同命令的前端路径略有区别：
+
+- `shapefix analyze`：使用 fx 前端做直线图检查；
+- `shapefix contract`：`auto` 模式下检查模型是否包含 `if/for/while`，有控制流时使用 AST，
+  否则使用 fx；也可以用 `--frontend ast/fx` 强制；
+- `shapefix repair`：使用 AST 前端，以便进行路径敏感分析、失败定位和源码编辑；
+- `shapefix eval`：复用 `repair` 流程，并在其外部增加真实 PyTorch 执行验证。
+
+fx 前端得到 SSA 图；AST 前端则构造一个小的符号解释器，支持分支和静态循环。
+AST 解释器还维护 `env`、`pc`、`pre`、调用轨迹、循环栈和输出来源，因此同一个变量在不同路径
+或不同循环迭代中可以具有不同抽象形状。这使它不仅是流敏感的，而且是路径敏感的。
+
+#### 第 2 步：符号化
+
+输入形状字符串被解析成符号维度。例如 `(B, S, H)` 会分配共享变量 `B`、`S`、`H`；
+具体维度直接作为常量。fx 前端还需要用 `make_example_inputs` 生成追踪输入（符号维度取默认值 2），
+AST 前端则把抽象输入绑定到函数参数、模块对象的 `self` 以及默认参数。
+
+#### 第 3 步：前向抽象解释
+
+对于模型中的每个操作：
+
+1. 解析算子名和参数；
+2. 找到转移函数；
+3. 根据输入抽象形状计算输出形状；
+4. 检查算子前置条件；
+5. 记录错误约束、假设、未知算子或调用记录。
+
+在 assume 模式下，`Linear`、`Conv`、`view`、`matmul` 等算子不立即终止分析，而是把失败条件记录到
+约束集合中。这样，后续可以推断“哪些输入能让模型通过”，而不是只对一个输入报错。
+
+对于 AST 路径：
+
+- 遇到 `if` 时，分别克隆当前状态到 true/false 路径；
+- 将条件加入路径条件 `pc`；
+- 用 Z3 检查路径可行性，剪掉不可满足路径；
+- 对静态循环展开迭代并记录循环上下文；
+- 每次算子调用记录 `data_deps`、`control_origins`、`loop_stack` 等信息。
+
+#### 第 4 步：契约或修复诊断
+
+在 `contract` 模式中，路径收集完成后执行：
+
+- 约束去重；
+- 用 Z3 判断可满足性；
+- 对不可行路径、必然失败路径和正常路径生成契约子句；
+- 输出每条路径的 `condition`、`preconditions`、`output`；
+- 在可满足时给出示例输入。
+
+示例：
+
+```text
+inputs: x: (B, D)
+preconditions: D == 8
+output: (B, 4)
+status: satisfiable
+example inputs: (1, 8)
+```
+
+在 `repair` 模式中，具体测试会先按每个测试的形状构造 `SymbolicSpec`，反复调用 AST 分析并检查：
+
+- 是否存在前置条件错误；
+- 是否存在硬错误；
+- 是否存在未建模算子；
+- 输出形状是否与期望匹配。
+
+符号目标则直接解析目标条件、期望输出或按路径期望，并在目标条件约束下检查每条目标可达路径。
+
+#### 第 5 步：定位和动态切片
+
+对失败的测试/目标路径，修复器确定起始位置：
+
+- 前置条件失败的调用记录；
+- 输出不匹配时 `return` 的 `output_deps`。
+
+然后执行 `dynamic_backward_slice`：
+
+```
+从失败调用或输出来源出发
+  -> 沿 data_deps 反向
+  -> 沿 control_origins.deps 追溯条件中使用的形状计算
+  -> 收集循环上下文
+```
+
+切片结果用于限制候选位置。输出不匹配时优先从输出来源反向切片；如果找不到输出来源，再回退到
+路径上的调用集合。
+
+#### 第 6 步：候选生成
+
+针对切片中的调用生成候选：
+
+- 模块维度修改：`Linear`、`Conv`、`BatchNorm`、`LayerNorm`、`Embedding`；
+- 生产者/消费者方向修改；
+- `Linear`/`Conv` adapter；
+- `view/reshape` 目标修改；
+- `Linear` 前插入 `flatten`；
+- 显式 `matmul/bmm/mm` 前插入 `transpose`；
+- `if` 条件取反；
+- 多个候选的组合。
+
+每个候选带有语义风险值。风险越高，越靠后。例如 `view` 修改风险低于模块参数修改，
+后者低于 guard 修改。
+
+#### 第 7 步：搜索和验证
+
+修复器使用迭代加深搜索：
+
+```
+for depth in 1..max_edits:
+    枚举 depth 个候选的组合
+    跳过位置冲突的组合
+    应用候选到模型副本和 AST
+    重新分析所有测试/符号目标
+    如果全部通过，保留为已验证候选
+```
+
+默认：
+
+- 最多 2 个编辑；
+- 最多 200 个候选；
+- 最多 500 次候选验证；
+- 按编辑数、语义风险和下游错误数排序。
+
+验证候选时会重新运行 AST 分析器，而不是信任候选生成器自己的判断；具体测试检查所有形状测试，
+符号目标检查目标条件下的所有可达路径。
+
+#### 第 8 步：结果输出
+
+修复结果包含：
+
+- `status`：`repaired`、`already_satisfied`、`not_found` 等；
+- 每个候选的编辑描述；
+- 编辑数 `cost` 和语义风险 `risk`；
+- 搜索次数；
+- 可选 JSON 输出。
+
+`repair` 返回的是候选，不直接修改源文件。候选描述了修改哪个模块参数、插入什么 adapter、
+修改哪个 `view` 目标或翻转哪个 `if` 条件。
+
+### 2.2 一个完整的修复例子
+
+以 `MLP` 为例：
+
+```python
+class MLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(8, 16)
+        self.fc2 = nn.Linear(16, 4)
+
+    def forward(self, x):
+        return self.fc2(torch.relu(self.fc1(x)))
+```
+
+目标测试为输入 `(2,16)`、期望输出 `(2,4)`：
+
+1. 具体测试被转换成 `SymbolicSpec`；
+2. AST 分析执行 `fc1` 时发现最后一维 16 与 `in_features=8` 不匹配；
+3. 记录 `fc1` 错误，继续传播后续节点；
+4. 切片从 `fc1` 错误记录反向定位，并切到生产者关系；
+5. 生成候选：
+   - 在 `fc1` 前插入 `Linear(16,8)` adapter；
+   - 将 `fc1.in_features` 改为 16；
+6. 两个候选分别应用后重新分析所有测试，均通过形状验证；
+7. 按风险排序，adapter 风险 3，模块参数修改风险 4。
+
+命令输出会是：
+
+```
+status: repaired
+candidates:
+  1. insert Linear(16, 8) adapter before fc1  (cost=1, risk=3)
+  2. fc1.in_features -> 16  (cost=1, risk=4)
+```
+
+这展示了一个关键点：**分析和候选生成使用同一套 AST 语义，但候选最终仍要重新经过完整验证。**
+
+### 2.3 评测工作流程
+
+`shapefix eval` 与 `repair` 分离，流程为：
+
+```
+构造正确模型
+  -> 注入已知错误
+  -> 运行 shapefix repair
+  -> 取出候选 edits
+  -> apply_edits 到模型副本
+  -> 真实 PyTorch 执行所有测试
+  -> 统计 TPR/FPR 和 top-1/top-k
+```
+
+评测的独立性与 `repair` 的内部验证形成互补：
+
+- `repair` 内部验证基于形状分析和 Z3；
+- `eval` 额外使用真实 PyTorch 执行，检查候选在具体输入上是否真的可运行；
+- 评测还包含不参与主 top-k 分母的 challenge suite 和 boundary suite。
+
 ## 3. 抽象域与形状分析
 
 ### 3.1 多项式形状域
