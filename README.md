@@ -240,8 +240,13 @@ eager top-1: 10/10
 eager top-3: 10/10
 ```
 
-此外 `shapefix eval` 还会单独运行 4 个边界 case，当前 4 个都按预期返回
-`not_found`，不计入主 top-k 分母。
+此外 `shapefix eval` 还会单独运行：
+
+- 3 个 challenge case：需要 2 个编辑的两个 case 修复成功，需要 3 个编辑的 case
+  在默认 `max_edits=2` 下返回 `not_found`，top-1/top-3 均为 2/3；
+- 4 个 boundary case：当前 4 个都按预期返回 `not_found`。
+
+这些 suite 不计入主 top-1/top-k 分母。
 
 详细 case 和指标见 [docs/eval.md](docs/eval.md)。
 
@@ -254,7 +259,7 @@ eager top-3: 10/10
 | 自定义子模块/辅助方法受限内联 | 已实现 |
 | 形状契约推断、示例输入与 JSON 输出 | 已实现 |
 | 具体/符号目标修复、多目标、provenance 切片 | 已实现 |
-| bug 注入与 eager 修复评测 | 已实现第一版（10 个 case） |
+| bug 注入与 eager 修复评测 | 已实现（主 benchmark 10 + challenge 3 + boundary 4） |
 
 ## 设计约定
 

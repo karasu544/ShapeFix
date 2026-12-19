@@ -5,9 +5,11 @@ from __future__ import annotations
 from shapefix.eval.benchmark import (
     build_boundary_cases,
     build_cases,
+    build_challenge_cases,
     evaluate_benchmark,
     evaluate_boundary,
     evaluate_case,
+    evaluate_challenge,
 )
 
 
@@ -42,3 +44,13 @@ def test_boundary_cases() -> None:
     assert summary["cases"] == len(results)
     assert summary["handled"] == len(results)
     assert all(result.handled for result in results)
+
+
+def test_challenge_cases() -> None:
+    assert len(build_challenge_cases()) == 3
+    results, summary = evaluate_challenge()
+    assert summary["cases"] == len(results)
+    assert summary["statuses"] == {"repaired": 2, "not_found": 1}
+    assert summary["top1"] == 2
+    assert summary["topk"] == 2
+    assert summary["handled"] == 3

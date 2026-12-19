@@ -46,7 +46,7 @@ shapefix eval --top-k 3
 | `guard_a` | `wrong_guard` | `(2,16)->(2,2)` + `(2,8)->(2,4)` |
 | `guard_b` | `wrong_guard` | `(2,12)->(2,3)` + `(2,4)->(2,6)` |
 
-## 当前结果
+## 主 benchmark 当前结果
 
 运行 `shapefix eval` 得到的首批结果为：
 
@@ -70,6 +70,28 @@ mean repair time: 约 0.02s
 - 修复器全部生成已通过形状分析的候选；
 - 前 1 个候选经真实 PyTorch 执行全部满足测试；
 - 因此 top-1 / top-3 在这个小基准上都是 10/10。
+
+## 挑战用例
+
+挑战用例仍然使用当前支持的候选类型，但需要多个编辑：
+
+| case | 预期 | 说明 |
+|---|---|---|
+| `two_linear_bugs` | `repaired` | 两个 Linear 的 `in_features` 同时错误，需要 2 个编辑 |
+| `three_linear_bugs` | `not_found` | 三个 Linear 同时错误，超出默认 `max_edits=2` |
+| `two_branch_bugs` | `repaired` | 两个分支各有一个 Linear 错误，需要 2 个编辑 |
+
+当前结果：
+
+```
+challenge cases: 3
+repaired: 2
+top1: 2
+top3: 2
+statuses: {'repaired': 2, 'not_found': 1}
+```
+
+这组结果与主 benchmark 的 10/10 对照，展示了单 bug 基线与多编辑挑战之间的差距。
 
 ## 边界用例
 
